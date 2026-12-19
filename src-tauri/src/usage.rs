@@ -163,15 +163,36 @@ pub fn response(mut row: UsageRecord, value: &Value) -> UsageRecord {
     }
     row
 }
-pub fn audio(mut row: UsageRecord, milliseconds: i64) -> UsageRecord {
+pub fn audio(mut row: UsageRecord, milliseconds: i64, value: &Value) -> UsageRecord {
     row.audio_ms = milliseconds.max(0);
-    if (200..300).contains(&row.status) {
-        row.cost_nanos = match row.model.as_str() {
-            "whisper-1" => Some(row.audio_ms * 100),
-            "gpt-transcribe" => Some(row.audio_ms * 75),
-            _ => None,
+    if !(200..300).contains(&row.status) {
+        return row;
+    }
+    let rate = match row.model.as_str() {
+        "whisper-1" => 100,
+        "gpt-transcribe" => 75,
+        _ => return row,
+    };
+    if value.get("model").is_some_and(|model| model != &row.model) {
+        return row;
+    }
+    let basis = if let Some(receipt) = value.get("usage") {
+        let Some(seconds) = receipt["seconds"].as_f64() else {
+            return row;
         };
-        row.basis = "audio_duration".into();
+        let reported_ms = (seconds * 1000.0).round();
+        if receipt["type"] != "duration" || seconds < 0.0 || reported_ms >= (i64::MAX / rate) as f64
+        {
+            return row;
+        }
+        row.audio_ms = reported_ms as i64;
+        "provider_audio_duration"
+    } else {
+        "audio_duration"
+    };
+    row.cost_nanos = row.audio_ms.checked_mul(rate);
+    if row.cost_nanos.is_some() {
+        row.basis = basis.into();
     }
     row
 }
@@ -263,17 +284,53 @@ mod tests {
         );
     }
     #[test]
-    fn audio_counts_each_uploaded_millisecond_including_overlap() {
+    fn audio_without_receipt_estimates_each_uploaded_millisecond_including_overlap() {
         assert_eq!(
-            audio(record("whisper-1", "asr", 200, None, None), 60_500).cost_nanos,
+            audio(
+                record("whisper-1", "asr", 200, None, None),
+                60_500,
+                &json!({})
+            )
+            .cost_nanos,
             Some(6_050_000)
         );
-        assert_eq!(
-            audio(record("gpt-transcribe", "asr", 200, None, None), 60_000).cost_nanos,
-            Some(4_500_000)
+        let estimate = audio(
+            record("gpt-transcribe", "asr", 200, None, None),
+            60_000,
+            &json!({}),
         );
+        assert_eq!(estimate.cost_nanos, Some(4_500_000));
+        assert_eq!(estimate.basis, "audio_duration");
+    }
+    #[test]
+    fn transcription_uses_provider_duration_and_keeps_invalid_receipts_unpriced() {
+        let row = record("gpt-transcribe", "asr", 200, None, None);
+        let receipt = json!({"usage": {"type": "duration", "seconds": 5.125}});
+        let measured = audio(row.clone(), 4500, &receipt);
+        assert_eq!(measured.audio_ms, 5125);
+        assert_eq!(measured.cost_nanos, Some(384_375));
+        assert_eq!(measured.basis, "provider_audio_duration");
+        for value in [
+            json!({"usage": {"type": "duration", "seconds": -0.0001}}),
+            json!({"usage": {"type": "duration", "seconds": "5"}}),
+            json!({"usage": {"type": "duration", "seconds": 1e25}}),
+            json!({"usage": {"type": "duration", "seconds": 1e15}}),
+            json!({"usage": {"type": "tokens", "seconds": 5}}),
+            json!({"model": "unexpected", "usage": receipt["usage"]}),
+            json!({"usage": null}),
+        ] {
+            let unpriced = audio(row.clone(), 4500, &value);
+            assert_eq!(unpriced.audio_ms, 4500);
+            assert_eq!(unpriced.cost_nanos, None);
+            assert_eq!(unpriced.basis, "unknown");
+        }
         assert_eq!(
-            audio(record("gpt-transcribe", "asr", 503, None, None), 60_000).cost_nanos,
+            audio(
+                record("gpt-transcribe", "asr", 503, None, None),
+                4500,
+                &receipt
+            )
+            .cost_nanos,
             None
         );
     }

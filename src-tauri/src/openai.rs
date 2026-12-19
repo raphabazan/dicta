@@ -178,10 +178,20 @@ impl OpenAIClient {
                 .json()
                 .await
                 .map_err(|_| "api_invalid_json".to_string())?;
-            self.persist_usage(&crate::usage::audio(usage, duration_ms))?;
+            let usage = crate::usage::audio(usage, duration_ms, &value);
+            self.persist_usage(&usage)?;
             crate::diagnostics::event(
                 "asr_request",
-                json!({"model":model,"attempt":attempt,"status":status,"request_id":request_id,"elapsed_ms":start.elapsed().as_millis()}),
+                json!({
+                    "model": model,
+                    "attempt": attempt,
+                    "status": status,
+                    "request_id": request_id,
+                    "elapsed_ms": start.elapsed().as_millis(),
+                    "local_audio_ms": duration_ms,
+                    "audio_ms": usage.audio_ms,
+                    "usage_basis": usage.basis,
+                }),
             );
             if status < 300 {
                 return transcription_text(&value);
