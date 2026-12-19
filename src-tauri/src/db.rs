@@ -134,11 +134,15 @@ mod tests {
         database
             .save_transcription("antigo", 1, None, None, Some(99999), None)
             .unwrap();
-        let mut row = crate::usage::record("whisper-1", "asr", 0, None, Some("session-1"));
+        let mut row = crate::usage::record("gpt-transcribe", "asr", 0, None, Some("session-1"));
         database.record_usage(&row).unwrap();
         row.status = 200;
         row.provider_request_id = Some("req-test".into());
-        row = crate::usage::audio(row, 60_000);
+        row = crate::usage::audio(
+            row,
+            59_985,
+            &serde_json::json!({"usage": {"type": "duration", "seconds": 60}}),
+        );
         database.record_usage(&row).unwrap();
         database.record_usage(&row).unwrap();
         let unknown = crate::usage::record("gpt-6-luna", "command", 0, None, Some("session-1"));
@@ -149,7 +153,8 @@ mod tests {
         let summary = database.usage_summary(0, i64::MAX).unwrap();
         assert_eq!(summary.requests, 2);
         assert_eq!(summary.unknown_requests, 1);
-        assert_eq!(summary.cost_nanos, 6_000_000);
+        assert_eq!(summary.audio_ms, 60_000);
+        assert_eq!(summary.cost_nanos, 4_500_000);
         assert_eq!(summary.legacy_entries, 1);
         assert!(summary
             .recent

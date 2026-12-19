@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "dicta"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "base64 0.22.1",
  "cpal",
