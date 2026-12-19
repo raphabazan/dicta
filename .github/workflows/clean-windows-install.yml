@@ -1,0 +1,93 @@
+name: Clean Windows install
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Dicta release tag. Defaults to the latest release.
+        type: string
+  pull_request:
+    paths: [.github/workflows/clean-windows-install.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install the published MSI and start with an empty profile
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:REQUESTED_TAG
+          if (-not $tag) {
+            $tag = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq '.tagName'
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Expected a published Dicta version, received '$tag'."
+          }
+
+          $version = $tag.Substring(1)
+          $name = "Dicta_${version}_x64_en-US.msi"
+          $bundle = Join-Path $env:RUNNER_TEMP 'dicta-clean-bundle'
+          $installDir = Join-Path $env:RUNNER_TEMP 'dicta-clean-install'
+          $profileDir = Join-Path $env:RUNNER_TEMP 'dicta-clean-profile'
+          if ((Test-Path $installDir) -or (Test-Path $profileDir)) {
+            throw 'The install location and profile must be empty.'
+          }
+
+          New-Item -ItemType Directory $bundle | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $bundle --pattern $name --pattern latest.json
+          $msi = Join-Path $bundle $name
+          $manifest = Get-Content -LiteralPath (Join-Path $bundle 'latest.json') -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $version -or
+              [uri]$manifest.platforms.'windows-x86_64'.url -ne [uri]"https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$name" -or
+              -not $manifest.platforms.'windows-x86_64'.signature) {
+            throw 'The MSI does not match the published updater manifest.'
+          }
+
+          $installer = Start-Process msiexec.exe -ArgumentList @(
+            '/i', ('"' + $msi + '"'), '/quiet', '/norestart', ('INSTALLDIR="' + $installDir + '"')
+          ) -WindowStyle Hidden -PassThru
+          if (-not $installer.WaitForExit(180000)) {
+            throw 'The MSI installation did not finish within three minutes.'
+          }
+          if ($installer.ExitCode -ne 0) {
+            throw "The MSI installer exited with code $($installer.ExitCode)."
+          }
+
+          $binary = Get-Item -LiteralPath (Join-Path $installDir 'dicta.exe')
+          if ($binary.VersionInfo.ProductVersion -ne $version) {
+            throw 'The installed executable version does not match the release.'
+          }
+
+          $env:DICTA_DATA_DIR = $profileDir
+          # Startup requires a value. The smoke test never requests an inference.
+          $env:OPENAI_API_KEY = 'clean-install-placeholder'
+          Remove-Item -LiteralPath Env:GH_TOKEN -ErrorAction SilentlyContinue
+          $app = Start-Process -FilePath $binary.FullName -WorkingDirectory $installDir -WindowStyle Hidden -PassThru
+          $log = Join-Path $profileDir 'logs/runtime.jsonl'
+          $db = Join-Path $profileDir 'dicta.db'
+          try {
+            $until = (Get-Date).AddSeconds(45)
+            do {
+              if ($app.HasExited) { throw "Dicta exited during startup with code $($app.ExitCode)." }
+              if ((Test-Path -LiteralPath $db) -and (Test-Path -LiteralPath $log)) {
+                $events = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
+                if ($events -match '"event":"startup"' -and $events -match '"event":"update_state"') {
+                  Write-Output "Dicta $version installed and initialized its database and updater in a clean profile."
+                  exit 0
+                }
+              }
+              Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $until)
+            throw 'The application did not initialize its database and updater in the clean profile.'
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
