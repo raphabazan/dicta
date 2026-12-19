@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PRICE_VERSION: &str = "openai-standard-2026-10-17";
+pub const PRICE_VERSION: &str = "openai-standard-2026-12-19";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub request_id: String,
@@ -51,6 +51,30 @@ pub struct UsageStage {
 fn number(value: &Value) -> i64 {
     value.as_i64().unwrap_or(0).max(0)
 }
+
+fn cache_writes(details: &Value, total: i64) -> Option<(i64, i64)> {
+    if details.is_null() {
+        // Dicta requests the provider's default 30-minute cache lifetime.
+        return Some((total, 0));
+    }
+    let short = details["ttl_30m_tokens"].as_i64()?;
+    let long = details["ttl_12h_tokens"].as_i64()?;
+    (short >= 0 && long >= 0 && short.checked_add(long) == Some(total)).then_some((short, long))
+}
+
+pub fn reported_command_model<'a>(value: &'a Value, requested: &str) -> Option<&'a str> {
+    let model = value["model"].as_str()?;
+    let suffix = model.strip_prefix(requested)?;
+    let date_snapshot = suffix.len() == 11
+        && suffix.bytes().enumerate().all(|(index, byte)| {
+            if [0, 5, 8].contains(&index) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        });
+    (suffix.is_empty() || date_snapshot).then_some(model)
+}
 pub fn record(
     model: &str,
     stage: &str,
@@ -92,32 +116,49 @@ pub fn response(mut row: UsageRecord, value: &Value) -> UsageRecord {
     ]
     .iter()
     .all(|v| v.as_i64().is_some_and(|n| n >= 0));
-    if valid && row.cached_tokens + row.cache_write_tokens <= row.input_tokens {
+    let uncached = row
+        .input_tokens
+        .checked_sub(row.cached_tokens)
+        .and_then(|tokens| tokens.checked_sub(row.cache_write_tokens));
+    if let Some(uncached) = uncached.filter(|&tokens| valid && tokens >= 0) {
         row.basis = "provider_tokens_unpriced".into();
         let rates = match row.model.as_str() {
-            "gpt-6.1-sol" => Some((2000, 100, 2500, 10000)),
-            "gpt-6-luna" => Some((100, 10, 125, 500)),
+            "gpt-6.1-sol" => Some((2000, 100, 2500, 5000, 10000)),
+            "gpt-6-luna" => Some((100, 10, 125, 250, 500)),
             _ => None,
         };
+        if !value["model"].is_null() && reported_command_model(value, &row.model).is_none() {
+            return row;
+        }
+        let Some((short, long)) = cache_writes(
+            &usage["input_tokens_details"]["cache_write_tokens_details"],
+            row.cache_write_tokens,
+        ) else {
+            return row;
+        };
         // The app requests Standard processing. A different returned tier is explicit unknown.
-        let tier = value["service_tier"].as_str().unwrap_or("default");
-        if let Some((mut input, mut cached, mut writes, mut output)) =
-            rates.filter(|_| ["default", "standard"].contains(&tier))
+        let tier = &value["service_tier"];
+        let standard_tier = tier.is_null() || matches!(tier.as_str(), Some("default" | "standard"));
+        if let Some((mut input, mut cached, mut write_short, mut write_long, mut output)) =
+            rates.filter(|_| standard_tier)
         {
             if row.input_tokens > 272_000 {
                 input *= 2;
                 cached *= 2;
-                writes *= 2;
+                write_short *= 2;
+                write_long *= 2;
                 output = output * 3 / 2;
             }
-            row.cost_nanos = Some(
-                (row.input_tokens - row.cached_tokens - row.cache_write_tokens) * input
-                    + row.cached_tokens * cached
-                    + row.cache_write_tokens * writes
-                    + row.output_tokens * output
-                    + row.search_calls * 10_000_000,
-            );
-            row.basis = "provider_tokens".into();
+            let total = i128::from(uncached) * input
+                + i128::from(row.cached_tokens) * cached
+                + i128::from(short) * write_short
+                + i128::from(long) * write_long
+                + i128::from(row.output_tokens) * output
+                + i128::from(row.search_calls) * 10_000_000;
+            if let Ok(cost) = i64::try_from(total) {
+                row.cost_nanos = Some(cost);
+                row.basis = "provider_tokens".into();
+            }
         }
     }
     row
@@ -171,7 +212,7 @@ pub fn realtime_speech(mut row: UsageRecord, response: &Value) -> UsageRecord {
             row.cost_nanos =
                 Some((text_in - cached) * 600 + cached * 60 + text_out * 2400 + audio_out * 20_000);
             row.basis = "provider_tokens".into();
-            row.price_version = "openai-standard-2026-12-19".into();
+            row.price_version = PRICE_VERSION.into();
         }
     }
     row
@@ -261,5 +302,38 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn splits_cache_writes_by_the_reported_lifetime() {
+        let mut value = json!({
+            "model": "gpt-6.1-sol-2026-12-01",
+            "usage": {"input_tokens":100,"input_tokens_details":{
+                "cached_tokens":30,"cache_write_tokens":20,
+                "cache_write_tokens_details":{"ttl_30m_tokens":8,"ttl_12h_tokens":12}
+            },"output_tokens":10}
+        });
+        let quoted = |value| response(record("gpt-6.1-sol", "command", 200, None, None), value);
+        assert_eq!(quoted(&value).cost_nanos, Some(283_000));
+        assert_eq!(quoted(&value).price_version, PRICE_VERSION);
+        assert_eq!(
+            reported_command_model(&value, "gpt-6.1-sol"),
+            Some("gpt-6.1-sol-2026-12-01")
+        );
+        value["usage"]["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"] =
+            json!(13);
+        assert_eq!(quoted(&value).cost_nanos, None);
+    }
+
+    #[test]
+    fn does_not_price_unexpected_models_or_overflowing_receipts() {
+        let mut value = json!({"model":"unknown","usage":{"input_tokens":20,
+            "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":10}});
+        let quoted = |value| response(record("gpt-6-luna", "command", 200, None, None), value);
+        assert_eq!(quoted(&value).cost_nanos, None);
+        assert_eq!(reported_command_model(&value, "gpt-6-luna"), None);
+        value["model"] = json!("gpt-6-luna");
+        value["usage"]["input_tokens"] = json!(i64::MAX);
+        assert_eq!(quoted(&value).cost_nanos, None);
     }
 }

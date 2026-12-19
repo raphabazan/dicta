@@ -268,9 +268,21 @@ impl OpenAIClient {
             .await
             .map_err(|_| "api_invalid_json".to_string())?;
         self.persist_usage(&crate::usage::response(usage, &value))?;
+        let usage = &value["usage"];
+        let writes = &usage["input_tokens_details"]["cache_write_tokens_details"];
         crate::diagnostics::event(
             "prompt_request",
-            json!({"model":model,"status":status,"request_id":request_id,"elapsed_ms":start.elapsed().as_millis(),"input_tokens":value["usage"]["input_tokens"],"output_tokens":value["usage"]["output_tokens"]}),
+            json!({
+                "model": model,
+                "effective_model": crate::usage::reported_command_model(&value, model),
+                "status": status,
+                "request_id": request_id,
+                "elapsed_ms": start.elapsed().as_millis(),
+                "input_tokens": usage["input_tokens"].as_i64(),
+                "output_tokens": usage["output_tokens"].as_i64(),
+                "cache_write_30m_tokens": writes["ttl_30m_tokens"].as_i64(),
+                "cache_write_12h_tokens": writes["ttl_12h_tokens"].as_i64(),
+            }),
         );
         if status >= 300 {
             return Err(api_error(status, &value));
