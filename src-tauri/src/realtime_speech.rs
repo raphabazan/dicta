@@ -36,7 +36,23 @@ fn wav(pcm: &[u8]) -> Result<Vec<u8>, String> {
     Ok(target.into_inner())
 }
 
-pub async fn synthesize(api_key: &str, text: &str) -> Result<(Vec<u8>, Value), String> {
+pub struct SpeechCompletion {
+    pub audio: Result<Vec<u8>, String>,
+    pub response: Value,
+}
+
+fn finish_response(response: Value, text: &str, transcript: &str, pcm: &[u8]) -> SpeechCompletion {
+    let audio = if response["status"] != "completed" {
+        Err("speech_incomplete".into())
+    } else if comparable(transcript) != comparable(text) {
+        Err("speech_text_mismatch".into())
+    } else {
+        wav(pcm)
+    };
+    SpeechCompletion { audio, response }
+}
+
+pub async fn synthesize(api_key: &str, text: &str) -> Result<SpeechCompletion, String> {
     tokio::time::timeout(Duration::from_secs(35), request(api_key, text))
         .await
         .map_err(|_| "speech_timeout".to_string())?
@@ -92,7 +108,7 @@ try {
     Ok(output.stdout)
 }
 
-async fn request(api_key: &str, text: &str) -> Result<(Vec<u8>, Value), String> {
+async fn request(api_key: &str, text: &str) -> Result<SpeechCompletion, String> {
     let mut request = format!("wss://api.openai.com/v1/realtime?model={MODEL}")
         .into_client_request()
         .map_err(|_| "speech_endpoint")?;
@@ -145,14 +161,12 @@ async fn request(api_key: &str, text: &str) -> Result<(Vec<u8>, Value), String> 
                 transcript.push_str(event["delta"].as_str().ok_or("speech_protocol")?);
             }
             Some("response.done") => {
-                let response = event["response"].clone();
-                if response["status"] != "completed" {
-                    return Err("speech_incomplete".into());
-                }
-                if comparable(&transcript) != comparable(text) {
-                    return Err("speech_text_mismatch".into());
-                }
-                return Ok((wav(&audio)?, response));
+                return Ok(finish_response(
+                    event["response"].clone(),
+                    text,
+                    &transcript,
+                    &audio,
+                ));
             }
             Some("error") => return Err("speech_provider_error".into()),
             _ => {}
@@ -164,6 +178,22 @@ async fn request(api_key: &str, text: &str) -> Result<(Vec<u8>, Value), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_audio_keeps_the_provider_receipt() {
+        let response = json!({"status":"completed","usage":{"output_tokens":5}});
+        let completion = finish_response(response, "Total 500.", "Total 50.", &[1, 0]);
+        assert_eq!(completion.audio.unwrap_err(), "speech_text_mismatch");
+        assert_eq!(completion.response["usage"]["output_tokens"], 5);
+
+        let response = json!({"status":"incomplete","usage":{"output_tokens":3}});
+        let completion = finish_response(response, "Total 500.", "Total 500.", &[1, 0]);
+        assert_eq!(completion.audio.unwrap_err(), "speech_incomplete");
+        assert_eq!(completion.response["usage"]["output_tokens"], 3);
+
+        let completion = finish_response(json!({"status":"completed"}), "Hi.", "Hi.", &[1, 0]);
+        assert!(completion.audio.unwrap().starts_with(b"RIFF"));
+    }
 
     #[test]
     fn validates_pcm_and_preserves_literal_numbers_in_comparison() {
