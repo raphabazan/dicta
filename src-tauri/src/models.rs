@@ -1,5 +1,13 @@
 pub const DEFAULT_COMMAND: &str = "gpt-6.1-sol";
 pub const LIGHT_COMMAND: &str = "gpt-6-luna";
+pub const FILE_TRANSCRIPTION: &str = "gpt-transcribe";
+
+pub fn transcription_model(model: &str) -> Option<&'static str> {
+    match model {
+        "whisper-1" | "gpt-transcribe" => Some(FILE_TRANSCRIPTION),
+        _ => None,
+    }
+}
 
 pub fn normalize(model: &str) -> &str {
     match model {
@@ -12,6 +20,19 @@ pub fn normalize(model: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restores_saved_whisper_jobs_using_the_supported_transcription_route() {
+        assert_eq!(
+            super::transcription_model("whisper-1"),
+            Some("gpt-transcribe")
+        );
+        assert_eq!(
+            super::transcription_model("gpt-transcribe"),
+            Some("gpt-transcribe")
+        );
+        assert_eq!(super::transcription_model("unknown"), None);
+    }
+
     #[test]
     fn migrates_each_command_tier_without_changing_dictation() {
         assert_eq!(super::normalize("gpt-5.4"), "gpt-6.1-sol");

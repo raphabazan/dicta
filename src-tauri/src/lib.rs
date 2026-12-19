@@ -614,8 +614,10 @@ async fn start_recording_audio(
         .load_setting("asr_model")
         .ok()
         .flatten()
-        .filter(|m| ["whisper-1", "gpt-transcribe"].contains(&m.as_str()))
-        .unwrap_or_else(|| "whisper-1".into());
+        .as_deref()
+        .and_then(models::transcription_model)
+        .unwrap_or(models::FILE_TRANSCRIPTION)
+        .to_owned();
     let (_, hint) = build_transcription_hints(&state.database);
     let mut config = dictation::Config {
         segments: load_segment_config(&state.database),
@@ -762,7 +764,10 @@ fn get_asr_model(state: State<'_, AppState>) -> String {
         .load_setting("asr_model")
         .ok()
         .flatten()
-        .unwrap_or_else(|| "whisper-1".into())
+        .as_deref()
+        .and_then(models::transcription_model)
+        .unwrap_or(models::FILE_TRANSCRIPTION)
+        .to_owned()
 }
 
 #[tauri::command]
@@ -770,12 +775,11 @@ fn set_asr_model(state: State<'_, AppState>, model: String) -> Result<(), String
     if state.sessions.busy() {
         return Err("Aguarde a sessão atual terminar.".into());
     }
-    if !["whisper-1", "gpt-transcribe"].contains(&model.as_str()) {
-        return Err("Modelo de transcrição não suportado.".into());
-    }
+    let model =
+        models::transcription_model(&model).ok_or("Modelo de transcrição não suportado.")?;
     state
         .database
-        .save_setting("asr_model", &model)
+        .save_setting("asr_model", model)
         .map_err(|e| e.to_string())
 }
 
@@ -1182,7 +1186,7 @@ async fn send_text_prompt(
     let ctx = context(&state, app.clone());
     let config = dictation::Config {
         segments: segmentation::SegmentConfig::default(),
-        asr_model: "whisper-1".into(),
+        asr_model: models::FILE_TRANSCRIPTION.into(),
         prompt_model: Some(model),
         languages: vec![],
         hint: None,
@@ -1490,7 +1494,7 @@ async fn process_single_queue_item(
                     &format!("queue:{}", item.id),
                     &text,
                     None,
-                    "whisper-1",
+                    models::FILE_TRANSCRIPTION,
                     "transcription",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1525,7 +1529,7 @@ async fn process_single_queue_item(
                     &format!("queue:{}", item.id),
                     &text,
                     None,
-                    "whisper-1",
+                    models::FILE_TRANSCRIPTION,
                     "transcription",
                 )
                 .map_err(|e| e.to_string())?;
