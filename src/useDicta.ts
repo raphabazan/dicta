@@ -176,6 +176,9 @@ export function useDicta() {
       on<boolean>("tts-toggled", (tts) => {
         if (!disposed) setPrefs((previous) => ({ ...previous, tts }));
       }),
+      on("tts-error", () => {
+        if (!disposed) setError("A leitura em voz alta foi interrompida. O texto continua disponível no histórico.");
+      }),
       on<string>("model-selected", (selectedModel) => {
         if (!disposed) {
           setPrefs((previous) => ({ ...previous, selectedModel }));

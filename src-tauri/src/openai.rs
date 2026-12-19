@@ -277,49 +277,26 @@ impl OpenAIClient {
         response_text(&value)
     }
 
-    /// Generate speech audio from text using OpenAI TTS API
+    /// Request literal speech and play only completed, verified audio.
     pub async fn speak_text(&self, text: &str) -> Result<Vec<u8>, String> {
-        let body = json!({
-            "model": "tts-1",
-            "input": text,
-            "voice": "nova",
-            "response_format": "mp3"
-        });
-
-        let mut usage = self.begin_usage("tts-1", "tts")?;
+        let mut usage = self.begin_usage(crate::realtime_speech::MODEL, "tts")?;
         usage.characters = text.chars().count() as i64;
         self.persist_usage(&usage)?;
-        let response = self
-            .client
-            .post("https://api.openai.com/v1/audio/speech")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| "tts_connection".to_string())?;
-
-        usage.status = response.status().as_u16();
-        usage.provider_request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        self.persist_usage(&crate::usage::speech(usage, text))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error = response.json().await.unwrap_or_default();
-            return Err(api_error(status.as_u16(), &error));
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed to read TTS response: {}", e))?;
-
-        println!("✅ TTS audio received: {} bytes", bytes.len());
-        Ok(bytes.to_vec())
+        let (wav, response) = match crate::realtime_speech::synthesize(&self.api_key, text).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::diagnostics::event("speech_provider_failed", json!({"category":error}));
+                #[cfg(windows)]
+                return crate::realtime_speech::synthesize_local(text).await;
+                #[cfg(not(windows))]
+                return Err(error);
+            }
+        };
+        usage.status = 200;
+        usage.provider_request_id = response["id"].as_str().map(str::to_string);
+        usage.audio_ms = ((wav.len().saturating_sub(44) as i64) * 1000) / 48_000;
+        self.persist_usage(&crate::usage::realtime_speech(usage, &response))?;
+        Ok(wav)
     }
 
     fn audio_to_wav(&self, audio_data: Vec<f32>, sample_rate: u32) -> Result<Vec<u8>, String> {
