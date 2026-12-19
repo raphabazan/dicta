@@ -283,21 +283,44 @@ impl OpenAIClient {
         let mut usage = self.begin_usage(crate::realtime_speech::MODEL, "tts")?;
         usage.characters = text.chars().count() as i64;
         self.persist_usage(&usage)?;
-        let (wav, response) = match crate::realtime_speech::synthesize(&self.api_key, text).await {
-            Ok(value) => value,
-            Err(error) => {
-                crate::diagnostics::event("speech_provider_failed", json!({"category":error}));
-                #[cfg(windows)]
-                return crate::realtime_speech::synthesize_local(text).await;
-                #[cfg(not(windows))]
-                return Err(error);
+        let error = match crate::realtime_speech::synthesize(&self.api_key, text).await {
+            Ok(completion) => {
+                let recorded = self.record_speech_completion(usage, &completion);
+                match completion.audio {
+                    Ok(wav) => {
+                        recorded?;
+                        return Ok(wav);
+                    }
+                    Err(error) => {
+                        if recorded.is_err() {
+                            crate::diagnostics::event("speech_usage_store_failed", json!({}));
+                        }
+                        error
+                    }
+                }
             }
+            Err(error) => error,
         };
-        usage.status = 200;
-        usage.provider_request_id = response["id"].as_str().map(str::to_string);
-        usage.audio_ms = ((wav.len().saturating_sub(44) as i64) * 1000) / 48_000;
-        self.persist_usage(&crate::usage::realtime_speech(usage, &response))?;
-        Ok(wav)
+        crate::diagnostics::event("speech_provider_failed", json!({"category":error}));
+        #[cfg(windows)]
+        return crate::realtime_speech::synthesize_local(text).await;
+        #[cfg(not(windows))]
+        return Err(error);
+    }
+
+    fn record_speech_completion(
+        &self,
+        mut usage: crate::usage::UsageRecord,
+        completion: &crate::realtime_speech::SpeechCompletion,
+    ) -> Result<(), String> {
+        if completion.response["status"] == "completed" {
+            usage.status = 200;
+        }
+        usage.provider_request_id = completion.response["id"].as_str().map(str::to_string);
+        if let Ok(wav) = &completion.audio {
+            usage.audio_ms = ((wav.len().saturating_sub(44) as i64) * 1000) / 48_000;
+        }
+        self.persist_usage(&crate::usage::realtime_speech(usage, &completion.response))
     }
 
     fn audio_to_wav(&self, audio_data: Vec<f32>, sample_rate: u32) -> Result<Vec<u8>, String> {
@@ -486,6 +509,45 @@ mod tests {
             transcription_text(&json!({"text":"Olá, Rapha. Não, trinta!"})).unwrap(),
             "Olá, Rapha. Não, trinta!"
         );
+    }
+    #[test]
+    fn speech_usage_is_counted_once_even_when_audio_is_rejected() {
+        let store = std::sync::Arc::new(crate::db::Database::new(":memory:".into()).unwrap());
+        let client = OpenAIClient::new("test".into()).with_usage_store(store.clone());
+        let usage = client
+            .begin_usage(crate::realtime_speech::MODEL, "tts")
+            .unwrap();
+        let completion = crate::realtime_speech::SpeechCompletion {
+            audio: Err("speech_text_mismatch".into()),
+            response: json!({
+                "id":"resp_test",
+                "status":"completed",
+                "usage": {
+                    "input_tokens":30,
+                    "output_tokens":10,
+                    "input_token_details":{"text_tokens":30,"cached_tokens":5},
+                    "output_token_details":{"text_tokens":2,"audio_tokens":8}
+                }
+            }),
+        };
+        client
+            .record_speech_completion(usage.clone(), &completion)
+            .unwrap();
+        client.record_speech_completion(usage, &completion).unwrap();
+        let summary = store.usage_summary(0, i64::MAX).unwrap();
+        assert_eq!(summary.requests, 1);
+        assert_eq!(summary.unknown_requests, 0);
+        assert_eq!(summary.cost_nanos, 180_100);
+        assert_eq!(summary.audio_ms, 0);
+        assert_eq!(
+            summary.recent[0].provider_request_id.as_deref(),
+            Some("resp_test")
+        );
+        assert_eq!(
+            summary.recent[0].price_version,
+            "openai-standard-2026-12-19"
+        );
+        assert!(completion.audio.is_err());
     }
     #[test]
     fn empty_transcripts_are_failures() {
