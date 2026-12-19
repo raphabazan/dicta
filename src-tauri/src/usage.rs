@@ -313,7 +313,8 @@ mod tests {
                 "cache_write_tokens_details":{"ttl_30m_tokens":8,"ttl_12h_tokens":12}
             },"output_tokens":10}
         });
-        let quoted = |value| response(record("gpt-6.1-sol", "command", 200, None, None), value);
+        let quoted =
+            |value: &Value| response(record("gpt-6.1-sol", "command", 200, None, None), value);
         assert_eq!(quoted(&value).cost_nanos, Some(283_000));
         assert_eq!(quoted(&value).price_version, PRICE_VERSION);
         assert_eq!(
@@ -329,7 +330,8 @@ mod tests {
     fn does_not_price_unexpected_models_or_overflowing_receipts() {
         let mut value = json!({"model":"unknown","usage":{"input_tokens":20,
             "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":10}});
-        let quoted = |value| response(record("gpt-6-luna", "command", 200, None, None), value);
+        let quoted =
+            |value: &Value| response(record("gpt-6-luna", "command", 200, None, None), value);
         assert_eq!(quoted(&value).cost_nanos, None);
         assert_eq!(reported_command_model(&value, "gpt-6-luna"), None);
         value["model"] = json!("gpt-6-luna");
