@@ -23,7 +23,6 @@ export function TranscriptionSettings({
           value={model}
           onChange={(e) => void onModel(e.target.value)}
         >
-          <option value="whisper-1">Whisper</option>
           <option value="gpt-transcribe">GPT-Transcribe</option>
         </select>
       </label>

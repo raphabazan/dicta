@@ -26,7 +26,7 @@ const settings: Record<string, unknown> = {
   get_transcription_languages: ["pt", "en"],
   get_game_mode_enabled: true,
   get_game_mode_processes: ["cs2.exe", "valorant.exe"],
-  get_asr_model: "whisper-1",
+  get_asr_model: "gpt-transcribe",
   get_web_search_enabled: true,
   get_tts_enabled: false,
   get_user_prompt_model: "gpt-6.1-sol",

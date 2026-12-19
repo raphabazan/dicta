@@ -813,8 +813,11 @@ pub async fn recover(ctx: Context, id: String) -> Result<(), String> {
     if record.status == "incomplete" {
         return Err("A captura perdeu áudio. O original disponível foi preservado; esta sessão exige revisão manual.".into());
     }
-    let config: Config =
+    let mut config: Config =
         serde_json::from_str(&record.config).map_err(|_| "session_config".to_string())?;
+    config.asr_model = crate::models::transcription_model(&config.asr_model)
+        .unwrap_or(crate::models::FILE_TRANSCRIPTION)
+        .to_owned();
     let interruption = ctx.manager.begin(&id, config.segments.enabled)?;
     let claimed = ctx
         .database

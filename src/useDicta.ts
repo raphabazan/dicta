@@ -36,7 +36,7 @@ export function useDicta() {
       target_seconds: 20,
       silence_ms: 500,
     } as SegmentConfig,
-    asr: "whisper-1",
+    asr: "gpt-transcribe",
     languages: ["pt", "en"],
     game: true,
     processes: [] as string[],

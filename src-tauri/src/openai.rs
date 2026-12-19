@@ -103,8 +103,14 @@ impl OpenAIClient {
         hint: Option<&str>,
     ) -> Result<String, String> {
         let languages = language.into_iter().map(str::to_string).collect::<Vec<_>>();
-        self.transcribe_with_model(audio, rate, "whisper-1", &languages, hint)
-            .await
+        self.transcribe_with_model(
+            audio,
+            rate,
+            crate::models::FILE_TRANSCRIPTION,
+            &languages,
+            hint,
+        )
+        .await
     }
     pub async fn transcribe_with_model(
         &self,
@@ -114,9 +120,8 @@ impl OpenAIClient {
         languages: &[String],
         hint: Option<&str>,
     ) -> Result<String, String> {
-        if !["whisper-1", "gpt-transcribe"].contains(&model) {
-            return Err("unsupported_transcription_model".into());
-        }
+        let model =
+            crate::models::transcription_model(model).ok_or("unsupported_transcription_model")?;
         if rate == 0 || audio.is_empty() {
             return Err("empty_audio".into());
         }
@@ -137,12 +142,8 @@ impl OpenAIClient {
                         .mime_str("audio/wav")
                         .map_err(|_| "audio_multipart".to_string())?,
                 );
-            if model == "gpt-transcribe" {
-                for language in languages {
-                    form = form.text("languages[]", language.clone());
-                }
-            } else if languages.len() == 1 {
-                form = form.text("language", languages[0].clone());
+            for language in languages {
+                form = form.text("languages[]", language.clone());
             }
             if let Some(hint) = hint {
                 form = form.text("prompt", hint.to_string());
