@@ -2,7 +2,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{io::Cursor, time::Duration};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message},
+    WebSocketStream,
+};
 
 pub const MODEL: &str = "gpt-realtime-2.1-mini";
 const RATE: u32 = 24_000;
@@ -118,9 +122,16 @@ async fn request(api_key: &str, text: &str) -> Result<SpeechCompletion, String> 
             .parse()
             .map_err(|_| "speech_credentials")?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+    let (socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .map_err(|_| "speech_connection")?;
+    exchange(socket, text).await
+}
+
+async fn exchange(
+    mut socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    text: &str,
+) -> Result<SpeechCompletion, String> {
     let mut started = false;
     let mut audio = Vec::new();
     let mut transcript = String::new();
@@ -178,6 +189,42 @@ async fn request(api_key: &str, text: &str) -> Result<SpeechCompletion, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn losing_the_connection_discards_partial_audio() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (local, peer) = tokio::io::duplex(4096);
+        let reader = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let mut provider = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let fixture = "Total de R$ 1.024,50.";
+        let simulate = async {
+            provider
+                .send(Message::text(json!({"type":"session.created"}).to_string()))
+                .await
+                .unwrap();
+            let frame = provider.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(request["type"], "response.create");
+            assert_eq!(
+                request["response"]["input"][0]["content"][0]["text"],
+                fixture
+            );
+            provider
+                .send(Message::text(
+                    json!({"type":"response.output_audio.delta","delta":"AQACAA=="}).to_string(),
+                ))
+                .await
+                .unwrap();
+            drop(provider);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(exchange(reader, fixture), simulate)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.err().as_deref(), Some("speech_connection"));
+    }
 
     #[test]
     fn rejected_audio_keeps_the_provider_receipt() {

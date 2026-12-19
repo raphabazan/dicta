@@ -11,6 +11,7 @@ mod queue;
 mod realtime_speech;
 pub mod segmentation;
 mod system_audio;
+mod tts_playback;
 mod updates;
 mod usage;
 
@@ -112,8 +113,7 @@ struct AppState {
     last_transcription: Arc<Mutex<Option<String>>>,
     tts_enabled: Arc<Mutex<bool>>,
     tts_sink: Arc<Mutex<Option<rodio::Sink>>>,
-    tts_stream_handle: Arc<Mutex<Option<rodio::OutputStreamHandle>>>,
-    tts_active: Arc<Mutex<bool>>,
+    speech_playback: tts_playback::Playback,
     queue_dir: PathBuf,
     shortcut_errors: Arc<Mutex<Vec<String>>>,
 }
@@ -440,23 +440,21 @@ fn looks_like_url(s: &str) -> bool {
 
 /// Play TTS audio in chunks (sentence by sentence) with visual widget feedback.
 /// Each chunk is generated and played sequentially so audio starts fast.
-/// Can be cancelled by setting tts_active to false.
-async fn play_tts_chunked(
-    app: AppHandle,
-    text: String,
-    openai: Arc<openai::OpenAIClient>,
-    _tts_sink: Arc<Mutex<Option<rodio::Sink>>>,
-    _tts_stream_handle: Arc<Mutex<Option<rodio::OutputStreamHandle>>>,
-    tts_active: Arc<Mutex<bool>>,
-) {
+/// Synthesize verified audio with one owner of the output device at a time.
+async fn play_tts_chunked(app: AppHandle, text: String, openai: Arc<openai::OpenAIClient>) {
     let state = app.state::<AppState>();
     let Ok(_activity) = state.updates.activity() else {
         return;
     };
-    // Set active flag
-    *tts_active.lock().unwrap() = true;
+    let clean_text = strip_links_for_tts(&text);
+    if clean_text.trim().is_empty() {
+        return;
+    }
+    let Some(session) = state.speech_playback.begin().await else {
+        return;
+    };
+    let started = Instant::now();
 
-    // Show TTS widget
     if let Some(w) = app.get_webview_window("tts-widget") {
         if let Ok(Some(monitor)) = app.primary_monitor() {
             let screen = monitor.size();
@@ -467,130 +465,73 @@ async fn play_tts_chunked(
         let _ = w.show();
     }
 
-    // Strip markdown links and raw URLs so TTS doesn't read them
-    let clean_text = strip_links_for_tts(&text);
     let chunks = openai::split_into_tts_chunks(&clean_text);
-    println!("🔊 TTS chunked playback: {} chunks", chunks.len());
-
-    // Channel to send audio bytes from async context to the playback thread.
-    // The playback thread owns the OutputStream (not Send) and creates Sinks.
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let tts_active_for_thread = tts_active.clone();
-
-    // Dedicated playback thread — owns the OutputStream so it always uses
-    // the current default output device (not the one from app startup).
-    let playback_thread = std::thread::spawn(move || {
-        let (_stream, stream_handle) = match rodio::OutputStream::try_default() {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!("❌ Failed to open audio output for TTS: {}", e);
-                return;
-            }
-        };
-
-        let mut current_sink: Option<rodio::Sink> = None;
-
-        while let Ok(audio_bytes) = audio_rx.recv() {
-            // Check if cancelled
-            if !*tts_active_for_thread.lock().unwrap() {
-                break;
-            }
-
-            // Wait for previous chunk to finish
-            if let Some(ref sink) = current_sink {
-                while !sink.empty() {
-                    if !*tts_active_for_thread.lock().unwrap() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                if !*tts_active_for_thread.lock().unwrap() {
-                    break;
-                }
-            }
-
-            // Stop previous and play new
-            if let Some(s) = current_sink.take() {
-                s.stop();
-            }
-
-            if let Ok(src) = rodio::Decoder::new(std::io::Cursor::new(audio_bytes)) {
-                if let Ok(sink) = rodio::Sink::try_new(&stream_handle) {
-                    sink.append(src);
-                    current_sink = Some(sink);
-                }
-            }
-        }
-
-        // Wait for last chunk to finish playing
-        if let Some(ref sink) = current_sink {
-            while !sink.empty() {
-                if !*tts_active_for_thread.lock().unwrap() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        // _stream drops here, releasing output device
+    let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(1);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut cancellation = session.cancellation();
+    let playback_cancellation = cancellation.clone();
+    let playback = tokio::task::spawn_blocking(move || {
+        tts_playback::play_audio(audio_rx, ready_tx, playback_cancellation)
     });
 
-    for (i, chunk) in chunks.iter().enumerate() {
-        if !*tts_active.lock().unwrap() {
-            println!("🔇 TTS cancelled at chunk {}/{}", i + 1, chunks.len());
-            break;
-        }
-
-        println!(
-            "🔊 TTS chunk {}/{}: generating audio for {} chars...",
-            i + 1,
-            chunks.len(),
-            chunk.len()
-        );
-
-        let cancelled = async {
-            loop {
-                if !*tts_active.lock().unwrap() {
+    let mut queued = 0;
+    let mut first_audio_ms = None;
+    let mut failure = None;
+    let ready = tokio::select! {
+        biased;
+        _ = cancellation.wait_for(|cancelled| *cancelled) => false,
+        ready = ready_rx => ready.is_ok(),
+    };
+    if ready {
+        for chunk in &chunks {
+            let speech = tokio::select! {
+                biased;
+                _ = cancellation.wait_for(|cancelled| *cancelled) => break,
+                speech = openai.speak_text(chunk) => speech,
+            };
+            let audio = match speech {
+                Ok(audio) => audio,
+                Err(error) => {
+                    failure = Some(error);
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        };
-        let speech = tokio::select! {
-            result = openai.speak_text(chunk) => result,
-            _ = cancelled => break,
-        };
-        match speech {
-            Ok(audio) => {
-                if !*tts_active.lock().unwrap() {
-                    println!("🔇 TTS cancelled after generating chunk {}", i + 1);
-                    break;
-                }
-                println!("🔊 TTS chunk {}/{} sent to playback", i + 1, chunks.len());
-                if audio_tx.send(audio).is_err() {
-                    println!("🔇 Playback thread closed");
-                    break;
-                }
-            }
-            Err(e) => {
-                eprintln!("❌ TTS chunk {} failed: {}", i + 1, e);
-                let _ = app.emit("tts-error", &e);
+            };
+            let sent = tokio::select! {
+                biased;
+                _ = cancellation.wait_for(|cancelled| *cancelled) => false,
+                result = audio_tx.send(audio) => result.is_ok(),
+            };
+            if !sent {
                 break;
             }
+            first_audio_ms.get_or_insert_with(|| started.elapsed().as_millis());
+            queued += 1;
         }
     }
-
-    // Drop sender to signal playback thread there's no more data
     drop(audio_tx);
-
-    // Wait for playback thread to finish
-    let _ = playback_thread.join();
-
-    // Clean up
-    *tts_active.lock().unwrap() = false;
+    let playback_failure = match playback.await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some("speech_playback_failed".into()),
+    };
+    let failure = failure.or(playback_failure);
+    if let Some(error) = failure.as_ref().filter(|_| !session.cancelled()) {
+        let _ = app.emit("tts-error", error);
+    }
     if let Some(w) = app.get_webview_window("tts-widget") {
         let _ = w.hide();
     }
-    println!("🔊 TTS chunked playback finished");
+    diagnostics::event(
+        "speech_playback_finished",
+        serde_json::json!({
+            "chunks": chunks.len(),
+            "queued": queued,
+            "first_audio_ms": first_audio_ms,
+            "elapsed_ms": started.elapsed().as_millis(),
+            "cancelled": session.cancelled(),
+            "failure": failure,
+        }),
+    );
 }
 
 #[tauri::command]
@@ -668,12 +609,7 @@ async fn start_recording_audio(
     if !(cfg!(debug_assertions) && std::env::var_os("DICTA_TEST_AUDIO").is_some()) {
         let _ = system_audio::mute_system_audio();
     }
-    let tts = (
-        state.tts_enabled.clone(),
-        state.tts_sink.clone(),
-        state.tts_stream_handle.clone(),
-        state.tts_active.clone(),
-    );
+    let tts_enabled = state.tts_enabled.clone();
     tokio::spawn(async move {
         let _activity = activity;
         let result = dictation::run(
@@ -703,14 +639,11 @@ async fn start_recording_audio(
                 .ok()
                 .flatten()
                 .is_some_and(|m| m != "transcribe-only");
-            if prompt && *tts.0.lock().unwrap() {
+            if prompt && *tts_enabled.lock().unwrap() {
                 tauri::async_runtime::spawn(play_tts_chunked(
                     ctx.app.clone(),
                     text,
                     Arc::new(ctx.client.for_source(&id)),
-                    tts.1,
-                    tts.2,
-                    tts.3,
                 ));
             }
         }
@@ -1219,12 +1152,7 @@ async fn send_text_prompt(
     state
         .sessions
         .update(&app, &id, |s| s.phase = "processing_command".into());
-    let tts = (
-        state.tts_enabled.clone(),
-        state.tts_sink.clone(),
-        state.tts_stream_handle.clone(),
-        state.tts_active.clone(),
-    );
+    let tts_enabled = state.tts_enabled.clone();
     tokio::spawn(async move {
         let _activity = activity;
         let result = dictation::run_text(&ctx, &id, &config, interruption, target).await;
@@ -1233,14 +1161,11 @@ async fn send_text_prompt(
         }
         ctx.manager.finished(&id);
         if let Ok(Some(text)) = result {
-            if *tts.0.lock().unwrap() {
+            if *tts_enabled.lock().unwrap() {
                 tauri::async_runtime::spawn(play_tts_chunked(
                     ctx.app.clone(),
                     text,
                     Arc::new(ctx.client.for_source(&id)),
-                    tts.1,
-                    tts.2,
-                    tts.3,
                 ));
             }
         }
@@ -1312,18 +1237,10 @@ fn set_tts_enabled(
 }
 
 #[tauri::command]
-fn stop_tts_playback(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    // Cancel chunked playback loop
-    *state.tts_active.lock().unwrap() = false;
-    // Stop current sink
-    let mut sink_guard = state.tts_sink.lock().unwrap();
-    if let Some(sink) = sink_guard.take() {
+fn stop_tts_playback(state: State<'_, AppState>) -> Result<(), String> {
+    state.speech_playback.stop();
+    if let Some(sink) = state.tts_sink.lock().unwrap().take() {
         sink.stop();
-        println!("🔇 TTS playback stopped");
-    }
-    // Hide widget
-    if let Some(w) = app.get_webview_window("tts-widget") {
-        let _ = w.hide();
     }
     Ok(())
 }
@@ -1739,9 +1656,6 @@ pub fn run() {
         .unwrap_or(false);
     let _ = database.recover_interrupted_sessions();
 
-    // Playback threads open the current device on demand, including after resume.
-    let tts_stream_handle_val = None;
-
     // Initialize queue directory
     let queue_dir = app_data_dir.join("queue");
     std::fs::create_dir_all(&queue_dir).ok();
@@ -1764,8 +1678,7 @@ pub fn run() {
         last_transcription: Arc::new(Mutex::new(None)),
         tts_enabled: Arc::new(Mutex::new(tts_default)),
         tts_sink: Arc::new(Mutex::new(None)),
-        tts_stream_handle: Arc::new(Mutex::new(tts_stream_handle_val)),
-        tts_active: Arc::new(Mutex::new(false)),
+        speech_playback: tts_playback::Playback::default(),
         queue_dir,
         shortcut_errors: Arc::new(Mutex::new(Vec::new())),
     };
@@ -2035,19 +1948,9 @@ pub fn run() {
                         // Alt+Shift+S: Stop TTS playback or read last message
                         tlog!("🔥 Hotkey pressed: Alt+Shift+S (TTS action)");
                         if let Some(state) = app.try_state::<AppState>() {
-                            let is_active = *state.tts_active.lock().unwrap();
-
-                            if is_active {
-                                // Stop current chunked playback
-                                *state.tts_active.lock().unwrap() = false;
-                                {
-                                    let mut sink_guard = state.tts_sink.lock().unwrap();
-                                    if let Some(sink) = sink_guard.take() {
-                                        sink.stop();
-                                    }
-                                }
-                                if let Some(w) = app.get_webview_window("tts-widget") {
-                                    let _ = w.hide();
+                            if state.speech_playback.stop() {
+                                if let Some(sink) = state.tts_sink.lock().unwrap().take() {
+                                    sink.stop();
                                 }
                                 println!("🔇 TTS playback stopped via Alt+Shift+S");
                             } else {
@@ -2055,12 +1958,9 @@ pub fn run() {
                                 let last_text = state.last_transcription.lock().unwrap().clone();
                                 if let Some(text) = last_text {
                                     let openai = state.openai_client.clone();
-                                    let tts_sink = state.tts_sink.clone();
-                                    let tts_handle = state.tts_stream_handle.clone();
-                                    let tts_active = state.tts_active.clone();
                                     let app_clone = app.clone();
                                     tauri::async_runtime::spawn(play_tts_chunked(
-                                        app_clone, text, openai, tts_sink, tts_handle, tts_active,
+                                        app_clone, text, openai,
                                     ));
                                 } else {
                                     println!("⚠️ No message to read aloud");
