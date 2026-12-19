@@ -8,6 +8,7 @@ mod lifecycle;
 mod models;
 pub mod openai;
 mod queue;
+mod realtime_speech;
 pub mod segmentation;
 mod system_audio;
 mod updates;
@@ -546,7 +547,19 @@ async fn play_tts_chunked(
             chunk.len()
         );
 
-        match openai.speak_text(chunk).await {
+        let cancelled = async {
+            loop {
+                if !*tts_active.lock().unwrap() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let speech = tokio::select! {
+            result = openai.speak_text(chunk) => result,
+            _ = cancelled => break,
+        };
+        match speech {
             Ok(audio) => {
                 if !*tts_active.lock().unwrap() {
                     println!("🔇 TTS cancelled after generating chunk {}", i + 1);
@@ -560,6 +573,8 @@ async fn play_tts_chunked(
             }
             Err(e) => {
                 eprintln!("❌ TTS chunk {} failed: {}", i + 1, e);
+                let _ = app.emit("tts-error", &e);
+                break;
             }
         }
     }

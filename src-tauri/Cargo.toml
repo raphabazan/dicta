@@ -1,6 +1,6 @@
 [package]
 name = "dicta"
-version = "0.5.5"
+version = "0.5.6"
 description = "Smart voice-to-text dictation tool"
 authors = ["Raphael"]
 edition = "2021"
@@ -19,6 +19,9 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 cpal = "0.15"
 hound = "3.5"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 dotenv = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rodio = "0.19"

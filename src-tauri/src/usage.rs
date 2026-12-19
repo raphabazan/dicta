@@ -134,11 +134,45 @@ pub fn audio(mut row: UsageRecord, milliseconds: i64) -> UsageRecord {
     }
     row
 }
-pub fn speech(mut row: UsageRecord, text: &str) -> UsageRecord {
+#[cfg(test)]
+fn speech(mut row: UsageRecord, text: &str) -> UsageRecord {
     row.characters = text.chars().count() as i64;
     if (200..300).contains(&row.status) && row.model == "tts-1" {
         row.cost_nanos = Some(row.characters * 15_000);
         row.basis = "characters".into();
+    }
+    row
+}
+
+pub fn realtime_speech(mut row: UsageRecord, response: &Value) -> UsageRecord {
+    let usage = &response["usage"];
+    let input = &usage["input_token_details"];
+    let output = &usage["output_token_details"];
+    let counts = [
+        &usage["input_tokens"],
+        &usage["output_tokens"],
+        &input["text_tokens"],
+        &input["cached_tokens"],
+        &output["text_tokens"],
+        &output["audio_tokens"],
+    ];
+    if let [Some(input_total), Some(output_total), Some(text_in), Some(cached), Some(text_out), Some(audio_out)] =
+        counts.map(|value| {
+            value
+                .as_i64()
+                .filter(|&count| (0..=1_000_000).contains(&count))
+        })
+    {
+        row.input_tokens = input_total;
+        row.output_tokens = output_total;
+        row.cached_tokens = cached;
+        row.reasoning_tokens = number(&output["reasoning_tokens"]);
+        if text_in == input_total && cached <= text_in && text_out + audio_out == output_total {
+            row.cost_nanos =
+                Some((text_in - cached) * 600 + cached * 60 + text_out * 2400 + audio_out * 20_000);
+            row.basis = "provider_tokens".into();
+            row.price_version = "openai-standard-2026-12-19".into();
+        }
     }
     row
 }
