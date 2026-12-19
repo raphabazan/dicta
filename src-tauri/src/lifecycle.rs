@@ -58,7 +58,7 @@ fn interrupted(app: &AppHandle) {
     if let Some(state) = app.try_state::<crate::AppState>() {
         state.sessions.interrupt(app, false);
         *state.is_recording.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *state.tts_active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        state.speech_playback.stop();
         if let Some(sink) = state
             .tts_sink
             .lock()
