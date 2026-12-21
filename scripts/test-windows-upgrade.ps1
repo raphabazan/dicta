@@ -74,13 +74,15 @@ if ($Scenario -ne 'native') {
     $target = Get-ReleaseAsset $toVersion "Dicta_${toVersion}_x64-setup.exe"
 }
 Remove-Item -LiteralPath Env:GH_TOKEN -ErrorAction SilentlyContinue
-Install-Package $baseline @('/S', '/NS')
-if ((Get-InstalledVersion $userBinary) -ne $fromVersion) { throw 'NSIS baseline was not installed for this user.' }
-
 if ($Scenario -ne 'native') {
     Install-Package 'msiexec.exe' @(
         '/i', ('"' + $msi + '"'), '/quiet', '/norestart', ('INSTALLDIR="' + $legacyInstall + '"')
     )
+}
+Install-Package $baseline @('/S', '/NS')
+if ((Get-InstalledVersion $userBinary) -ne $fromVersion) { throw 'NSIS baseline was not installed for this user.' }
+
+if ($Scenario -ne 'native') {
     $msiVersion = Get-InstalledVersion $machineBinary
     $nsisVersion = Get-InstalledVersion $userBinary
     $msiRegistered = Test-Path -LiteralPath $legacyRegistry
