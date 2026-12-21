@@ -7,12 +7,29 @@ on:
         description: Published Dicta release tag. Defaults to the latest release.
         type: string
   pull_request:
-    paths: [.github/workflows/clean-windows-install.yml]
+    paths: [.github/workflows/clean-windows-install.yml, scripts/test-windows-upgrade.ps1]
 
 permissions:
   contents: read
 
 jobs:
+  upgrade:
+    if: github.event_name == 'pull_request' || inputs.tag == ''
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [native, mixed-baseline, mixed-recovery]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise the published Windows upgrade
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: ./scripts/test-windows-upgrade.ps1 -Scenario $env:SCENARIO
+
   install:
     runs-on: windows-latest
     timeout-minutes: 12
