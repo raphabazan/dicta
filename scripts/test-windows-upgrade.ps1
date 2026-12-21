@@ -11,7 +11,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 
 $userBinary = Join-Path $env:LOCALAPPDATA 'Dicta\dicta.exe'
-$machineBinary = Join-Path $env:ProgramFiles 'Dicta\dicta.exe'
+$legacyInstall = Join-Path $env:RUNNER_TEMP 'dicta-legacy-msi-install'
+$machineBinary = Join-Path $legacyInstall 'dicta.exe'
 $profile = Join-Path $env:LOCALAPPDATA 'com.dicta.app'
 $db = Join-Path $profile 'dicta.db'
 $log = Join-Path $profile 'logs\runtime.jsonl'
@@ -77,9 +78,14 @@ Install-Package $baseline @('/S', '/NS')
 if ((Get-InstalledVersion $userBinary) -ne $fromVersion) { throw 'NSIS baseline was not installed for this user.' }
 
 if ($Scenario -ne 'native') {
-    Install-Package 'msiexec.exe' @('/i', ('"' + $msi + '"'), '/quiet', '/norestart')
-    if ((Get-InstalledVersion $machineBinary) -ne '0.5.2' -or -not (Test-Path -LiteralPath $legacyRegistry)) {
-        throw 'Could not reproduce a machine-wide MSI alongside the per-user NSIS installation.'
+    Install-Package 'msiexec.exe' @(
+        '/i', ('"' + $msi + '"'), '/quiet', '/norestart', ('INSTALLDIR="' + $legacyInstall + '"')
+    )
+    $msiVersion = Get-InstalledVersion $machineBinary
+    $nsisVersion = Get-InstalledVersion $userBinary
+    $msiRegistered = Test-Path -LiteralPath $legacyRegistry
+    if ($msiVersion -ne '0.5.2' -or $nsisVersion -ne $fromVersion -or -not $msiRegistered) {
+        throw "Mixed installation not reproduced. MSI binary='$msiVersion', NSIS binary='$nsisVersion', MSI registered=$msiRegistered."
     }
 }
 
