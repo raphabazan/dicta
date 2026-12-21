@@ -410,11 +410,9 @@ fn quiet_empty_tail(samples: &[f32], overlap: usize, reason: &str) -> bool {
 
 fn fallback_model<'a>(result: &Result<String, String>, model: &'a str) -> Option<&'a str> {
     match result {
-        Err(e) if e == "empty_transcription" => Some(if model == "whisper-1" {
-            "gpt-transcribe"
-        } else {
-            model
-        }),
+        Err(e) if e == "empty_transcription" => {
+            Some(crate::models::transcription_model(model).map_or(model, |canonical| canonical))
+        }
         _ => None,
     }
 }

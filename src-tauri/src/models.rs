@@ -1,6 +1,11 @@
+pub const POLICY_REVISION: &str = "dicta-openai-2026-12-21.1";
 pub const DEFAULT_COMMAND: &str = "gpt-6.1-sol";
 pub const LIGHT_COMMAND: &str = "gpt-6-luna";
 pub const FILE_TRANSCRIPTION: &str = "gpt-transcribe";
+pub const SPEECH: &str = "gpt-realtime-2.1-mini";
+pub const COMMAND_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+pub const TRANSCRIPTION_ENDPOINT: &str = "https://api.openai.com/v1/audio/transcriptions";
+pub const SPEECH_ENDPOINT: &str = "wss://api.openai.com/v1/realtime";
 
 pub fn transcription_model(model: &str) -> Option<&'static str> {
     match model {

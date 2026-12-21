@@ -27,14 +27,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_samples::<i16>()
         .map(|s| s.map(|v| v as f32 / i16::MAX as f32))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut results = Vec::new();
-    for model in ["whisper-1", "gpt-transcribe"] {
-        let start = Instant::now();
-        let result = client
-            .transcribe_with_model(audio.clone(), spec.sample_rate, model, &["pt".into()], None)
-            .await;
-        results.push(match result{Ok(text)=>json!({"operation":"transcription","model":model,"elapsed_ms":start.elapsed().as_millis(),"text":text}),Err(error)=>json!({"operation":"transcription","model":model,"elapsed_ms":start.elapsed().as_millis(),"error":error})});
-    }
+    let duration_ms = audio.len() as u64 * 1000 / spec.sample_rate as u64;
+    let model = "gpt-transcribe";
+    let start = Instant::now();
+    let result = client
+        .transcribe_with_model(audio, spec.sample_rate, model, &["pt".into()], None)
+        .await;
+    let mut results = vec![match result {
+        Ok(text) => {
+            json!({"operation":"transcription","model":model,"elapsed_ms":start.elapsed().as_millis(),"text":text})
+        }
+        Err(error) => {
+            json!({"operation":"transcription","model":model,"elapsed_ms":start.elapsed().as_millis(),"error":error})
+        }
+    }];
     for model in ["gpt-6-luna", "gpt-6.1-sol"] {
         let start = Instant::now();
         let result = client
@@ -48,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         results.push(match result{Ok(text)=>json!({"operation":"command","model":model,"elapsed_ms":start.elapsed().as_millis(),"text":text}),Err(error)=>json!({"operation":"command","model":model,"elapsed_ms":start.elapsed().as_millis(),"error":error})});
     }
-    let output = json!({"scope":"Synthetic smoke only; not an accuracy benchmark or default promotion","duration_ms":audio.len() as u64*1000/spec.sample_rate as u64,"results":results});
+    let output = json!({"scope":"Synthetic smoke only; not an accuracy benchmark or default promotion","duration_ms":duration_ms,"results":results});
     let formatted = serde_json::to_string_pretty(&output)?;
     if let Some(file) = arguments.get(2) {
         std::fs::write(file, &formatted)?;
