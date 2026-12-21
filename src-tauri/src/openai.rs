@@ -153,7 +153,7 @@ impl OpenAIClient {
             self.persist_usage(&usage)?;
             let response = self
                 .client
-                .post("https://api.openai.com/v1/audio/transcriptions")
+                .post(crate::models::TRANSCRIPTION_ENDPOINT)
                 .bearer_auth(&self.api_key)
                 .multipart(form)
                 .send()
@@ -183,7 +183,11 @@ impl OpenAIClient {
             crate::diagnostics::event(
                 "asr_request",
                 json!({
+                    "policy_revision": crate::models::POLICY_REVISION,
+                    "endpoint": crate::models::TRANSCRIPTION_ENDPOINT,
                     "model": model,
+                    "effective_model": crate::usage::reported_model(&value, model),
+                    "provider_model_reported": value["model"].is_string(),
                     "attempt": attempt,
                     "status": status,
                     "request_id": request_id,
@@ -191,6 +195,8 @@ impl OpenAIClient {
                     "local_audio_ms": duration_ms,
                     "audio_ms": usage.audio_ms,
                     "usage_basis": usage.basis,
+                    "cost_nanos": usage.cost_nanos,
+                    "price_version": usage.price_version,
                 }),
             );
             if status < 300 {
@@ -252,7 +258,7 @@ impl OpenAIClient {
         // No blind command retry: an ambiguous response may already have incurred work.
         let response = self
             .client
-            .post("https://api.openai.com/v1/responses")
+            .post(crate::models::COMMAND_ENDPOINT)
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
@@ -277,21 +283,30 @@ impl OpenAIClient {
             .json()
             .await
             .map_err(|_| "api_invalid_json".to_string())?;
-        self.persist_usage(&crate::usage::response(usage, &value))?;
+        let record = crate::usage::response(usage, &value);
+        self.persist_usage(&record)?;
         let usage = &value["usage"];
         let writes = &usage["input_tokens_details"]["cache_write_tokens_details"];
         crate::diagnostics::event(
             "prompt_request",
             json!({
+                "policy_revision": crate::models::POLICY_REVISION,
+                "endpoint": crate::models::COMMAND_ENDPOINT,
                 "model": model,
-                "effective_model": crate::usage::reported_command_model(&value, model),
+                "effective_model": crate::usage::reported_model(&value, model),
+                "provider_model_reported": value["model"].is_string(),
                 "status": status,
                 "request_id": request_id,
                 "elapsed_ms": start.elapsed().as_millis(),
                 "input_tokens": usage["input_tokens"].as_i64(),
                 "output_tokens": usage["output_tokens"].as_i64(),
+                "cached_tokens": record.cached_tokens,
+                "reasoning_tokens": record.reasoning_tokens,
                 "cache_write_30m_tokens": writes["ttl_30m_tokens"].as_i64(),
                 "cache_write_12h_tokens": writes["ttl_12h_tokens"].as_i64(),
+                "usage_basis": record.basis,
+                "cost_nanos": record.cost_nanos,
+                "price_version": record.price_version,
             }),
         );
         if status >= 300 {
@@ -352,7 +367,25 @@ impl OpenAIClient {
         if let Ok(wav) = &completion.audio {
             usage.audio_ms = ((wav.len().saturating_sub(44) as i64) * 1000) / 48_000;
         }
-        self.persist_usage(&crate::usage::realtime_speech(usage, &completion.response))
+        let usage = crate::usage::realtime_speech(usage, &completion.response);
+        self.persist_usage(&usage)?;
+        crate::diagnostics::event(
+            "speech_request",
+            json!({
+                "policy_revision": crate::models::POLICY_REVISION,
+                "endpoint": crate::models::SPEECH_ENDPOINT,
+                "model": usage.model,
+                "effective_model": crate::usage::reported_model(&completion.response, &usage.model),
+                "provider_model_reported": completion.response["model"].is_string(),
+                "status": usage.status,
+                "audio_verified": completion.audio.is_ok(),
+                "audio_ms": usage.audio_ms,
+                "usage_basis": usage.basis,
+                "cost_nanos": usage.cost_nanos,
+                "price_version": usage.price_version,
+            }),
+        );
+        Ok(())
     }
 
     fn audio_to_wav(&self, audio_data: Vec<f32>, sample_rate: u32) -> Result<Vec<u8>, String> {

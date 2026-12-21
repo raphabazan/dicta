@@ -8,7 +8,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
-pub const MODEL: &str = "gpt-realtime-2.1-mini";
+pub use crate::models::SPEECH as MODEL;
 const RATE: u32 = 24_000;
 const MAX_AUDIO_BYTES: usize = RATE as usize * 2 * 90;
 
@@ -113,7 +113,7 @@ try {
 }
 
 async fn request(api_key: &str, text: &str) -> Result<SpeechCompletion, String> {
-    let mut request = format!("wss://api.openai.com/v1/realtime?model={MODEL}")
+    let mut request = format!("{}?model={MODEL}", crate::models::SPEECH_ENDPOINT)
         .into_client_request()
         .map_err(|_| "speech_endpoint")?;
     request.headers_mut().insert(

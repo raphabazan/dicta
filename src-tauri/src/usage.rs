@@ -62,7 +62,7 @@ fn cache_writes(details: &Value, total: i64) -> Option<(i64, i64)> {
     (short >= 0 && long >= 0 && short.checked_add(long) == Some(total)).then_some((short, long))
 }
 
-pub fn reported_command_model<'a>(value: &'a Value, requested: &str) -> Option<&'a str> {
+pub fn reported_model<'a>(value: &'a Value, requested: &str) -> Option<&'a str> {
     let model = value["model"].as_str()?;
     let suffix = model.strip_prefix(requested)?;
     let date_snapshot = suffix.len() == 11
@@ -127,7 +127,7 @@ pub fn response(mut row: UsageRecord, value: &Value) -> UsageRecord {
             "gpt-6-luna" => Some((100, 10, 125, 250, 500)),
             _ => None,
         };
-        if !value["model"].is_null() && reported_command_model(value, &row.model).is_none() {
+        if !value["model"].is_null() && reported_model(value, &row.model).is_none() {
             return row;
         }
         let Some((short, long)) = cache_writes(
@@ -243,6 +243,21 @@ pub fn realtime_speech(mut row: UsageRecord, response: &Value) -> UsageRecord {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_reports_known_model_ids_from_provider_receipts() {
+        let speech = crate::models::SPEECH;
+        let transcription = crate::models::FILE_TRANSCRIPTION;
+        assert_eq!(reported_model(&json!({}), speech), None);
+        assert_eq!(
+            reported_model(&json!({"model": speech}), transcription),
+            None
+        );
+        assert_eq!(
+            reported_model(&json!({"model": transcription}), transcription),
+            Some(transcription)
+        );
+    }
     #[test]
     fn counts_full_input_cache_output_and_search_without_double_counting_reasoning() {
         let row = response(
@@ -375,7 +390,7 @@ mod tests {
         assert_eq!(quoted(&value).cost_nanos, Some(283_000));
         assert_eq!(quoted(&value).price_version, PRICE_VERSION);
         assert_eq!(
-            reported_command_model(&value, "gpt-6.1-sol"),
+            reported_model(&value, "gpt-6.1-sol"),
             Some("gpt-6.1-sol-2026-12-01")
         );
         value["usage"]["input_tokens_details"]["cache_write_tokens_details"]["ttl_12h_tokens"] =
@@ -390,7 +405,7 @@ mod tests {
         let quoted =
             |value: &Value| response(record("gpt-6-luna", "command", 200, None, None), value);
         assert_eq!(quoted(&value).cost_nanos, None);
-        assert_eq!(reported_command_model(&value, "gpt-6-luna"), None);
+        assert_eq!(reported_model(&value, "gpt-6-luna"), None);
         value["model"] = json!("gpt-6-luna");
         value["usage"]["input_tokens"] = json!(i64::MAX);
         assert_eq!(quoted(&value).cost_nanos, None);
