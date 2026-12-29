@@ -9,7 +9,11 @@ The application SHALL distinguish digital silence from a provider returning an e
 
 #### Scenario: An unresolved segment remains
 - **WHEN** a second attempt does not yield text
-- **THEN** preserve the recording for recovery. At the end of a transcription-only dictation, save the nonempty contiguous preview as partial history and attempt one paste using the original destination. Keep it available to the last-text shortcut. On successful recovery, promote the same history entry to the complete text without automatically pasting again. Interrupted sessions and command mode must not paste a partial result.
+- **THEN** retain all recognized segments in order. For a segmented recording, retry the whole PCM journal once when possible, except on interruption or permanent provider errors. Accept a nonempty result only if it covers the known speech in order.
+
+#### Scenario: A gap remains after retry
+- **WHEN** the whole recording cannot be recovered or omits known speech
+- **THEN** preserve audio for recovery and mark each gap in the preview. Save all available text as partial history in transcription-only mode and attempt one paste at the original destination. Retrying from the queue updates the same history entry without pasting again. Interrupted sessions and command mode must not paste a partial result.
 
 #### Scenario: Empty response on a final segment at the microphone noise floor
 - **WHEN** the provider returns a valid empty text for a stop or recovery tail whose new PCM16 samples have peak amplitude at most 16 and RMS at most 2

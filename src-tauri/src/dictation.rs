@@ -216,6 +216,7 @@ fn error_code(error: &str) -> String {
         "api_connection",
         "empty_transcription",
         "partial_transcription",
+        "asr_coverage_failed",
         "audio_too_large",
         "capture_failed",
         "session_interrupted",
@@ -363,21 +364,82 @@ fn persist_segment(
     ctx.manager.update(&ctx.app, id, |s| s.total += 1);
     Ok(row)
 }
+fn available_text(segments: &[StoredSegment]) -> String {
+    let mut parts = Vec::new();
+    let mut gap = false;
+    for segment in segments {
+        let Some(text) = &segment.text else {
+            gap = true;
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if gap {
+            parts.push(("[trecho pendente]".into(), false));
+        }
+        parts.push((text.clone(), !gap && segment.overlap_samples > 0));
+        gap = false;
+    }
+    if gap && !parts.is_empty() {
+        parts.push(("[trecho pendente]".into(), false));
+    }
+    merge_text(&parts)
+}
+
+// A second ASR pass can vary punctuation and individual words. Require matching
+// phrases in order from each known segment before replacing a saved preview.
+fn covers_segments(segments: &[StoredSegment], candidate: &str) -> bool {
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+    let all = words(candidate);
+    let mut remaining = all.as_slice();
+    let mut known = 0;
+    for text in segments.iter().filter_map(|s| s.text.as_deref()) {
+        let tokens = words(text);
+        if tokens.is_empty() {
+            continue;
+        }
+        known += tokens.len();
+        let width = tokens.len().min(3);
+        let mut matched = 0;
+        let mut cursor = 0;
+        while cursor + width <= tokens.len() {
+            let phrase = &tokens[cursor..cursor + width];
+            if let Some(at) = remaining.windows(width).position(|w| w == phrase) {
+                matched += width;
+                remaining = &remaining[at + width..];
+                cursor += width;
+            } else {
+                cursor += 1;
+            }
+        }
+        if matched * 2 < tokens.len() {
+            return false;
+        }
+    }
+    !all.is_empty() && all.len() * 10 >= known * 9
+}
+
 fn update_preview(ctx: &Context, id: &str) -> Result<(), String> {
     let segments = ctx
         .database
         .load_segments(id)
         .map_err(|_| "session_storage".to_string())?;
     let completed = segments.iter().filter(|s| s.text.is_some()).count() as u32;
-    let parts = segments
-        .iter()
-        .take_while(|s| s.text.is_some())
-        .map(|s| (s.text.clone().unwrap_or_default(), s.overlap_samples > 0))
-        .collect::<Vec<_>>();
-    let text = merge_text(&parts);
+    let text = available_text(&segments);
     ctx.manager.update(&ctx.app, id, |s| {
-        s.completed = completed;
-        s.text = text;
+        if completed >= s.completed {
+            s.completed = completed;
+            s.text = text;
+        }
     });
     Ok(())
 }
@@ -525,6 +587,53 @@ async fn drain_jobs(
     first_error.map_or(Ok(()), Err)
 }
 
+async fn retry_whole_recording(
+    ctx: &Context,
+    id: &str,
+    config: &Config,
+    interruption: &AtomicU8,
+    cause: &str,
+) -> Result<String, String> {
+    if interruption.load(Ordering::Acquire) != 0 || crate::should_disable_auto_retry(cause) {
+        return Err(cause.into());
+    }
+    let segments = ctx
+        .database
+        .load_segments(id)
+        .map_err(|_| "session_storage")?;
+    if segments.len() < 2 || !segments.iter().any(|s| s.text.is_none()) {
+        return Err(cause.into());
+    }
+    let raw = fs::read(ctx.root.join(id).join("audio.pcm")).map_err(|_| "spool_missing")?;
+    if raw.is_empty()
+        || raw.len() % 2 != 0
+        || config.rate == 0
+        || raw.len() as u64 / 2 * 1000 / config.rate as u64
+            != ctx.manager.snapshot().duration_ms as u64
+    {
+        return Err("spool_incomplete".into());
+    }
+    let samples = raw
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    drop(raw);
+    diagnostics::event(
+        "asr_whole_retry",
+        json!({"id":id,"cause":error_code(cause)}),
+    );
+    let client = ctx.client.for_source(id);
+    let text = tokio::select! {
+        result = client.transcribe_with_model(samples, config.rate, &config.asr_model, &config.languages, None) => result?,
+        _ = wait_for_interruption(interruption) => return Err("session_interrupted".into()),
+    };
+    if !covers_segments(&segments, &text) {
+        return Err("asr_coverage_failed".into());
+    }
+    diagnostics::event("asr_whole_recovered", json!({"id":id}));
+    Ok(text)
+}
+
 pub async fn run(
     ctx: Context,
     id: String,
@@ -639,8 +748,21 @@ pub async fn run(
         return Ok(None);
     }
     if let Some(error) = first_error {
-        // Rebuild the ordered prefix after all workers have finished publishing.
         update_preview(&ctx, &id)?;
+        let retry = retry_whole_recording(&ctx, &id, &config, &interruption, &error).await;
+        if interruption.load(Ordering::Acquire) != 0 {
+            fail(&ctx, &id, "session_interrupted", "recoverable");
+            return Ok(None);
+        }
+        match retry {
+            Ok(text) => {
+                return finish_text(&ctx, &id, &config, interruption, target, true, text).await
+            }
+            Err(reason) => diagnostics::event(
+                "asr_whole_unresolved",
+                json!({"id":id,"cause":error_code(&reason)}),
+            ),
+        }
         let preview = ctx.manager.snapshot().text;
         if config.prompt_model.is_none() && !preview.trim().is_empty() {
             ctx.database
@@ -702,6 +824,21 @@ async fn finalize(
                 .collect::<Vec<_>>(),
         )
     });
+    finish_text(ctx, id, config, interruption, target, automatic, text).await
+}
+
+async fn finish_text(
+    ctx: &Context,
+    id: &str,
+    config: &Config,
+    interruption: Arc<AtomicU8>,
+    target: Option<Target>,
+    automatic: bool,
+    text: String,
+) -> Result<Option<String>, String> {
+    if interruption.load(Ordering::Acquire) != 0 {
+        return Err("session_interrupted".into());
+    }
     let record = ctx
         .database
         .load_session(id)
@@ -916,8 +1053,34 @@ async fn recover_inner(
             provider_blocked.clone(),
         );
     }
-    drain_jobs(&mut jobs, &interruption).await?;
+    let result = drain_jobs(&mut jobs, &interruption).await;
     update_preview(ctx, id)?;
+    if let Err(error) = result {
+        let retry = retry_whole_recording(ctx, id, config, &interruption, &error).await;
+        if interruption.load(Ordering::Acquire) != 0 {
+            return Err("session_interrupted".into());
+        }
+        let text = match retry {
+            Ok(text) => text,
+            Err(reason) => {
+                let preview = ctx.manager.snapshot().text;
+                if config.prompt_model.is_none() && !preview.trim().is_empty() {
+                    ctx.database
+                        .save_result_once(
+                            id,
+                            &preview,
+                            Some(duration),
+                            &config.asr_model,
+                            "partial",
+                        )
+                        .map_err(|_| "session_storage")?;
+                    let _ = ctx.app.emit("history-updated", ());
+                }
+                return Err(reason);
+            }
+        };
+        return finish_text(ctx, id, config, interruption, None, false, text).await;
+    }
     finalize(ctx, id, config, interruption, None, false).await
 }
 pub async fn run_text(
@@ -948,6 +1111,57 @@ pub fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn segment(index: u32, text: Option<&str>) -> StoredSegment {
+        StoredSegment {
+            session_id: "test".into(),
+            index,
+            path: String::new(),
+            rate: 48000,
+            start_sample: index as u64 * 20 * 48000,
+            overlap_samples: 0,
+            reason: "pause".into(),
+            text: text.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn two_empty_middle_responses_do_not_hide_the_last_four_segments() {
+        let mut segments: Vec<_> = (0..11).map(|n| segment(n, Some("fala"))).collect();
+        segments[5].text = None;
+        segments[6].text = None;
+        segments[10].text = Some("última frase".into());
+        let preview = available_text(&segments);
+        assert_eq!(preview.matches("fala").count(), 8);
+        assert_eq!(preview.matches("[trecho pendente]").count(), 1);
+        assert!(preview.ends_with("última frase"));
+        assert!(available_text(&[segment(0, None), segment(1, Some(""))]).is_empty());
+        assert_eq!(
+            available_text(&[segment(0, None), segment(1, Some("fim"))]),
+            "[trecho pendente] fim"
+        );
+    }
+
+    #[test]
+    fn whole_recording_must_cover_known_speech_in_order() {
+        let parts = [
+            segment(0, Some("Primeiro ponto importante.")),
+            segment(1, None),
+            segment(2, Some("Terminar a mensagem agora.")),
+        ];
+        assert!(covers_segments(
+            &parts,
+            "Primeiro ponto importante, mais uma coisa. Terminar a mensagem agora!"
+        ));
+        assert!(!covers_segments(&parts, "Primeiro ponto importante."));
+        assert!(!covers_segments(
+            &parts,
+            "Terminar a mensagem agora. Primeiro ponto importante."
+        ));
+        assert!(!covers_segments(
+            &parts,
+            "Primeiro ponto importante e um final completamente diferente."
+        ));
+    }
     #[test]
     fn ignore_only_silent_new_audio_not_short_speech() {
         assert!(silent_payload(&[0.5, 0.7, 0.0, -1.0 / 32768.0], 2));
