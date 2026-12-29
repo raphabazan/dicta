@@ -11,12 +11,14 @@ pub struct Status {
     pub sequence: u64,
     pub phase: String,
     pub version: String,
+    pub at: i64,
 }
 
 #[derive(Default)]
 pub struct Manager {
     activity: Arc<RwLock<()>>,
     wake: Notify,
+    manual: Notify,
     status: Mutex<Status>,
 }
 
@@ -33,10 +35,14 @@ impl Manager {
 
     async fn wait_for_check(&self, interval: Duration, resume_delay: Duration) {
         tokio::select! {
+            _ = self.manual.notified() => {},
             _ = tokio::time::sleep(interval) => {},
             _ = self.wake.notified() => {
                 // Windows may report resume before networking is available.
-                tokio::time::sleep(resume_delay).await;
+                tokio::select! {
+                    _ = self.manual.notified() => {},
+                    _ = tokio::time::sleep(resume_delay) => {},
+                }
             },
         }
     }
@@ -48,6 +54,7 @@ impl Manager {
                 sequence: current.sequence + 1,
                 phase: phase.into(),
                 version: version.into(),
+                at: crate::now_ms(),
             };
             current.clone()
         };
@@ -66,7 +73,7 @@ pub fn get_update_status(state: State<'_, crate::AppState>) -> Status {
 
 #[tauri::command]
 pub fn check_updates(state: State<'_, crate::AppState>) {
-    state.updates.request_check();
+    state.updates.manual.notify_one();
 }
 
 async fn check_and_install(app: &AppHandle, manager: &Manager) -> Result<(), String> {
@@ -121,6 +128,18 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_check_skips_the_network_resume_delay() {
+        let manager = Manager::default();
+        manager.manual.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.wait_for_check(Duration::from_secs(60), Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn periodic_check_runs_without_a_window_or_resume_event() {

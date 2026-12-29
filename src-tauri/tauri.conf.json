@@ -1,6 +1,6 @@
 {
   "productName": "Dicta",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "identifier": "com.dicta.app",
   "build": {
     "beforeDevCommand": "npm run dev",

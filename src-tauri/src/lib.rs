@@ -631,7 +631,7 @@ async fn start_recording_audio(
                 dictation::fail(&ctx, &id, error, "recoverable");
             }
         }
-        ctx.manager.finished(&id);
+        dictation::finish_audio(&ctx, &id);
         if let Ok(Some(text)) = result {
             let prompt = ctx
                 .database
@@ -1664,6 +1664,7 @@ pub fn run() {
     // Initialize app state
     let session_dir = app_data_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).ok();
+    db::retention::enforce(&database, &app_data_dir);
     let app_state = AppState {
         updates: updates::Manager::default(),
         openai_client: Arc::new(
@@ -2041,7 +2042,7 @@ pub fn run() {
 
             // Build system tray
             let _tray = TrayIconBuilder::with_id("main-tray")
-                .tooltip("Dicta - Voice Transcription")
+                .tooltip(concat!("Dicta ",env!("CARGO_PKG_VERSION")))
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {

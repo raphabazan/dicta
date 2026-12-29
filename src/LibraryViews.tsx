@@ -85,7 +85,7 @@ export function QueueView({ app }: { app: Dicta }) {
           <h1>Fila</h1>
           <p>
             {count
-              ? `${count} ${count === 1 ? "item para retomar" : "itens para retomar"}. O progresso continua salvo.`
+              ? `${count} ${count === 1 ? "item para retomar" : "itens para retomar"}. Até 200 MB de áudio. Ao atingir o limite, o Dicta remove as gravações mais antigas e mantém as prévias no histórico.`
               : "Tudo em dia. Nenhum item pendente."}
           </p>
         </div>
