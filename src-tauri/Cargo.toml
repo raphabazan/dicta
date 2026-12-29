@@ -1,6 +1,6 @@
 [package]
 name = "dicta"
-version = "0.5.13"
+version = "0.5.14"
 description = "Smart voice-to-text dictation tool"
 authors = ["Raphael"]
 edition = "2021"

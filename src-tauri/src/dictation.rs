@@ -975,8 +975,19 @@ pub async fn recover(ctx: Context, id: String) -> Result<(), String> {
     if let Err(error) = &result {
         fail(&ctx, &id, error, "recoverable");
     }
-    ctx.manager.finished(&id);
+    finish_audio(&ctx, &id);
     result.map(|_| ())
+}
+
+// The session manager remains busy until pruning ends. Recovery cannot race expiration.
+pub fn finish_audio(ctx: &Context, id: &str) {
+    if let Some(profile) = ctx.root.parent() {
+        if crate::db::retention::enforce(&ctx.database, profile) {
+            let _ = ctx.app.emit("sessions-updated", ());
+            let _ = ctx.app.emit("history-updated", ());
+        }
+    }
+    ctx.manager.finished(id);
 }
 async fn recover_inner(
     ctx: &Context,

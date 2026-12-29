@@ -1,7 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { TranscriptionSettings } from "./TranscriptionSettings";
 import { sessionBusy } from "./session";
-import { call } from "./desktop";
+import { call, isPreview } from "./desktop";
+import { version } from "../package.json";
+import { updateSummary, type UpdateStatus } from "./updates";
 import { commandModels } from "./types";
 import type { Dicta } from "./useDicta";
 
@@ -33,7 +35,7 @@ function Toggle({
     </label>
   );
 }
-export function SettingsView({ app }: { app: Dicta }) {
+export function SettingsView({ app, update }: { app: Dicta; update: UpdateStatus }) {
   const { prefs, pending } = app;
   const disabled = !app.preferencesLoaded || sessionBusy(app.session);
   const [processes, setProcesses] = useState(prefs.processes.join(", "));
@@ -43,8 +45,14 @@ export function SettingsView({ app }: { app: Dicta }) {
       <div className="page-heading">
         <div>
           <h1>Configurações</h1>
-          <p>Ajustes para o seu jeito de ditar.</p>
+          <p role="status">Dicta {version} · {updateSummary(update)}</p>
         </div>
+        <button
+          disabled={isPreview || import.meta.env.DEV || !["current", "error"].includes(update.phase)}
+          onClick={() => void call("check_updates").catch(() => app.setError("Não foi possível verificar as atualizações."))}
+        >
+          Verificar atualizações
+        </button>
       </div>
       {disabled && (
         <p className="notice">
@@ -306,7 +314,7 @@ export function SettingsView({ app }: { app: Dicta }) {
         )}
       </details>
       <p className="caption muted build-label">
-        Dicta · {prefs.build || "Verificando versão…"}
+        Dicta {version} · {prefs.build || "Verificando versão…"}
       </p>
     </section>
   );

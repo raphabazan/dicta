@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { version } from "../package.json";
 import { useDicta } from "./useDicta";
 import { SessionPanel } from "./SessionPanel";
 import { HistoryView, QueueView } from "./LibraryViews";
@@ -25,6 +26,15 @@ export default function App() {
   const [view, setView] = useState<View>("home");
   const [update, setUpdate] = useState<UpdateStatus>({ sequence: 0, phase: "", version: "" });
   const updateText = updateMessage(update);
+  const [showVersion, setShowVersion] = useState(() => {
+    try { return !isPreview && localStorage.getItem("dicta.seenVersion") !== version; }
+    catch { return false; }
+  });
+  function dismissVersion() {
+    setShowVersion(false);
+    try { localStorage.setItem("dicta.seenVersion", version); }
+    catch { /* Storage may be unavailable. Dismiss for this session. */ }
+  }
   const count = app.queue.length + app.recoveries.length;
   const busy = sessionBusy(app.session);
   useEffect(() => {
@@ -88,6 +98,12 @@ export default function App() {
           </button>
         ))}
       </nav>
+      {showVersion && !updateText && !busy && (
+        <div className="update-banner">
+          <p role="status">Dicta {version} instalado. As atualizações são automáticas.</p>
+          <button onClick={dismissVersion}>Entendi</button>
+        </div>
+      )}
       {updateText && (
         <div className="update-banner">
           <p role="status">{updateText}</p>
@@ -133,7 +149,7 @@ export default function App() {
         {view === "history" && <HistoryView app={app} />}
         {view === "queue" && <QueueView app={app} />}
         {view === "usage" && <UsageView />}
-        {view === "settings" && <SettingsView app={app} />}
+        {view === "settings" && <SettingsView app={app} update={update} />}
       </main>
     </div>
   );
