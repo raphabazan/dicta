@@ -844,7 +844,7 @@ impl Database {
              ON CONFLICT(source_id) WHERE source_id IS NOT NULL DO UPDATE SET
                  text=excluded.text, timestamp=excluded.timestamp, duration_ms=excluded.duration_ms,
                  model=excluded.model, mode=excluded.mode
-             WHERE transcriptions.mode='partial' AND excluded.mode!='partial'",
+             WHERE transcriptions.mode='partial'",
             rusqlite::params![text, crate::now_ms(), duration, model, mode, source, cost],
         )?;
         Ok(())
