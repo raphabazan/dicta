@@ -1,4 +1,4 @@
-//! Bounded storage for pending Dicta recordings. Never follow paths from segment rows.
+//! Bounded storage for recent Dicta recordings. Never follow paths from segment rows.
 use super::Database;
 use rusqlite::OptionalExtension;
 use std::{
@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIMIT: u64 = 200_000_000;
+pub(super) const LIMIT: u64 = 200_000_000;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn enforce(db: &Database, profile: &Path) -> bool {
@@ -26,7 +26,7 @@ pub fn enforce(db: &Database, profile: &Path) -> bool {
     }
 }
 
-fn ordinary(meta: &fs::Metadata) -> bool {
+pub(super) fn ordinary(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -46,6 +46,7 @@ fn managed_audio(name: &str) -> bool {
 }
 
 enum Source {
+    Completed(String),
     Session(String),
     Legacy(i64),
 }
@@ -102,6 +103,12 @@ fn prune(db: &Database, profile: &Path, limit: u64) -> Result<usize> {
             }
             let meta = file.metadata()?;
             if ordinary(&meta) && meta.is_file() {
+                // Successful sessions no longer need per-request copies. The PCM
+                // is continuous and includes pauses, overlap boundaries and the tail.
+                if status == "ready" && file.file_name() != "audio.pcm" {
+                    fs::remove_file(file.path())?;
+                    continue;
+                }
                 bytes += meta.len();
                 files.push(file.path());
             }
@@ -110,7 +117,13 @@ fn prune(db: &Database, profile: &Path, limit: u64) -> Result<usize> {
             continue;
         }
         match status.as_str() {
-            "expired" | "ready" | "cancelled" => {
+            "ready" => items.push(Recording {
+                at: created_at,
+                source: Source::Completed(id),
+                files,
+                bytes,
+            }),
+            "expired" | "cancelled" => {
                 // Finish an interrupted deletion even if the budget is now sufficient.
                 remove_audio(&files)?;
                 let _ = fs::remove_dir(entry.path());
@@ -155,10 +168,15 @@ fn prune(db: &Database, profile: &Path, limit: u64) -> Result<usize> {
         if total <= limit {
             break;
         }
-        let mut conn = db.conn.lock().unwrap();
-        let tx = conn.transaction()?;
         match item.source {
+            Source::Completed(id) => {
+                // Evict the file only. History, delivery status and retry state stay intact.
+                remove_audio(&item.files)?;
+                let _ = fs::remove_dir(root.join(id));
+            }
             Source::Session(id) => {
+                let mut conn = db.conn.lock().unwrap();
+                let tx = conn.transaction()?;
                 if tx.execute("UPDATE dictation_sessions SET status='expired' WHERE id=?1 AND status IN ('recoverable','incomplete') AND claimed_until<?2",rusqlite::params![id,crate::now_ms()])? == 0 {
                     continue;
                 }
@@ -172,6 +190,8 @@ fn prune(db: &Database, profile: &Path, limit: u64) -> Result<usize> {
                 let _ = fs::remove_dir(root.join(id));
             }
             Source::Legacy(id) => {
+                let mut conn = db.conn.lock().unwrap();
+                let tx = conn.transaction()?;
                 if tx.execute(
                     "DELETE FROM pending_queue WHERE id=?1 AND audio_path=?2 AND claimed_until<?3",
                     rusqlite::params![id, item.files[0].to_str(), crate::now_ms()],
@@ -222,6 +242,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ready_keeps_original_only_and_shares_the_budget_in_capture_order() {
+        let db = Database::new(":memory:".into()).unwrap();
+        let p = Profile::new();
+        let old = p.session(&db, "1", 1, "ready");
+        let pending = p.session(&db, "2", 2, "recoverable");
+        let new = p.session(&db, "3", 3, "ready");
+        db.save_result_once("1", "saved", None, "model", "transcription")
+            .unwrap();
+        // 6 + 10 + 6. Only the pending recording needs its segment for recovery.
+        assert_eq!(prune(&db, &p.0, 22).unwrap(), 0);
+        assert!(!old.join("segment-0000.wav").exists());
+        assert!(old.join("audio.pcm").exists());
+        assert!(pending.join("segment-0000.wav").exists());
+        assert_eq!(prune(&db, &p.0, 21).unwrap(), 1);
+        assert!(!old.join("audio.pcm").exists());
+        assert_eq!(db.load_session("1").unwrap().unwrap().status, "ready");
+        assert_eq!(
+            db.load_result_for_source("1").unwrap().as_deref(),
+            Some("saved")
+        );
+        assert_eq!(db.load_recoverable_sessions().unwrap().len(), 1);
+        assert_eq!(prune(&db, &p.0, 6).unwrap(), 1);
+        assert!(new.join("audio.pcm").exists());
+        assert!(!pending.join("audio.pcm").exists());
+        assert_eq!(
+            db.load_result_for_source("2").unwrap().as_deref(),
+            Some("preview")
+        );
+        assert_eq!(prune(&db, &p.0, 6).unwrap(), 0);
+    }
+
+    #[test]
+    fn recovered_session_keeps_pcm_and_removes_duplicate_segments() {
+        let db = Database::new(":memory:".into()).unwrap();
+        let p = Profile::new();
+        let dir = p.session(&db, "1", 1, "recoverable");
+        assert!(db.claim_session("1").unwrap());
+        db.update_session("1", "ready", 100, "done").unwrap();
+        db.release_session("1").unwrap();
+        assert_eq!(prune(&db, &p.0, 6).unwrap(), 0);
+        assert!(dir.join("audio.pcm").exists());
+        assert!(!dir.join("segment-0000.wav").exists());
     }
 
     #[test]

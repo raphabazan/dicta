@@ -1,4 +1,5 @@
 export interface HistoryEntry {
+  has_audio?: boolean;
   id: number;
   text: string;
   timestamp: number;
