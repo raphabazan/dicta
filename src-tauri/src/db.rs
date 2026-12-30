@@ -1,3 +1,4 @@
+mod recordings;
 pub mod retention;
 use rusqlite::{Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptionEntry {
     pub id: Option<i64>,
+    pub has_audio: bool,
     pub text: String,
     pub timestamp: i64, // Unix timestamp in milliseconds
     pub duration_ms: Option<i64>,
@@ -709,7 +711,7 @@ impl Database {
     }
 
     pub fn load_latest_transcription(&self) -> Result<Option<TranscriptionEntry>> {
-        self.conn.lock().unwrap().query_row("SELECT id,text,timestamp,duration_ms,model,cost_cents,mode FROM transcriptions ORDER BY timestamp DESC,id DESC LIMIT 1",[],|row|Ok(TranscriptionEntry{id:Some(row.get(0)?),text:row.get(1)?,timestamp:row.get(2)?,duration_ms:row.get(3)?,model:row.get(4)?,cost_cents:row.get(5)?,mode:row.get(6)?})).optional()
+        self.conn.lock().unwrap().query_row("SELECT id,text,timestamp,duration_ms,model,cost_cents,mode FROM transcriptions ORDER BY timestamp DESC,id DESC LIMIT 1",[],|row|Ok(TranscriptionEntry{id:Some(row.get(0)?),has_audio:false,text:row.get(1)?,timestamp:row.get(2)?,duration_ms:row.get(3)?,model:row.get(4)?,cost_cents:row.get(5)?,mode:row.get(6)?})).optional()
     }
     pub fn load_history_page(&self, limit: u32, offset: u32) -> Result<Vec<TranscriptionEntry>> {
         let conn = self.conn.lock().unwrap();
@@ -717,6 +719,7 @@ impl Database {
         let rows = stmt
             .query_map(rusqlite::params![limit.min(200), offset], |row| {
                 Ok(TranscriptionEntry {
+                    has_audio: false,
                     id: Some(row.get(0)?),
                     text: row.get(1)?,
                     timestamp: row.get(2)?,

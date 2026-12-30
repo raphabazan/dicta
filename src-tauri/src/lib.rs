@@ -832,10 +832,47 @@ fn get_transcription_history(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Vec<TranscriptionEntry>, String> {
-    state
+    let mut entries = state
         .database
         .load_history_page(limit.unwrap_or(100), offset.unwrap_or(0))
-        .map_err(|e| format!("Failed to load history: {}", e))
+        .map_err(|e| format!("Failed to load history: {}", e))?;
+    state
+        .database
+        .mark_available_audio(&state.session_dir, &mut entries)
+        .map_err(|_| "Não foi possível consultar as gravações.")?;
+    Ok(entries)
+}
+
+#[tauri::command]
+async fn history_audio(
+    state: State<'_, AppState>,
+    entry_id: i64,
+) -> Result<tauri::ipc::Response, String> {
+    let activity = state.updates.activity()?;
+    let db = state.database.clone();
+    let root = state.session_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = activity;
+        db.history_wav(&root, entry_id)
+            .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|_| "Não foi possível carregar o áudio.")?
+}
+
+#[tauri::command]
+async fn export_history_audio(state: State<'_, AppState>, entry_id: i64) -> Result<String, String> {
+    let activity = state.updates.activity()?;
+    let db = state.database.clone();
+    let root = state.session_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = activity;
+        let downloads = dirs::download_dir().ok_or("Pasta Downloads indisponível.")?;
+        db.export_wav(&root, entry_id, &downloads)
+            .map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(|_| "Não foi possível salvar o áudio.")?
 }
 
 #[tauri::command]
@@ -1994,7 +2031,7 @@ pub fn run() {
             stop_recording_audio,
             cancel_recording,
             get_last_transcription,
-            get_transcription_history,
+            get_transcription_history, history_audio, export_history_audio,
             copy_to_clipboard,
             get_session_state,get_segment_config,set_segment_config,get_asr_model,set_asr_model,
             get_recoverable_sessions,retry_session,discard_session,paste_last_transcription,get_build_info,get_shortcut_errors,recover_runtime,get_web_search_enabled,set_web_search_enabled,

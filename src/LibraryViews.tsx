@@ -1,14 +1,58 @@
+import { useEffect, useState } from "react";
+import { call } from "./desktop";
 import { dateTime, duration, errorMessage, modelLabel } from "./format";
 import { sessionBusy } from "./session";
 import type { Dicta } from "./useDicta";
 
+function RecordingPlayer({ app, entryId }: { app: Dicta; entryId: number }) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let disposed = false;
+    let source = "";
+    void call<ArrayBuffer>("history_audio", { entryId })
+      .then((data) => {
+        if (disposed) return;
+        source = URL.createObjectURL(new Blob([data], { type: "audio/wav" }));
+        setUrl(source);
+      })
+      .catch((reason) => { if (!disposed) setError(errorMessage(reason)); });
+    return () => {
+      disposed = true;
+      if (source) URL.revokeObjectURL(source);
+    };
+  }, [entryId]);
+
+  if (error) return <p className="notice" role="alert">{error}</p>;
+  if (!url) return <p className="caption muted" role="status">Abrindo gravação…</p>;
+  return (
+    <div className="recording-player">
+      <audio controls autoPlay src={url} aria-label="Gravação original"
+        controlsList="nodownload" onError={() => setError("Não foi possível reproduzir o áudio.")} />
+      <button
+        disabled={app.pending.has("export-audio")}
+        title="Salvar uma cópia em Downloads, fora da limpeza automática"
+        onClick={() => void app.action("export-audio", async () => {
+          const path = await call<string>("export_history_audio", { entryId });
+          app.setMessage("Cópia salva em " + path);
+        })}
+      >
+        {app.pending.has("export-audio") ? "Salvando…" : "Salvar WAV"}
+      </button>
+    </div>
+  );
+}
+
 export function HistoryView({ app }: { app: Dicta }) {
+  const [listening, setListening] = useState<number | null>(null);
+  const busy = sessionBusy(app.session);
+  useEffect(() => { if (busy) setListening(null); }, [busy]);
   return (
     <section className="page scroll-area">
       <div className="page-heading">
         <div>
           <h1>Histórico</h1>
-          <p>Seus textos, do mais recente ao mais antigo.</p>
+          <p>Os áudios mais recentes dividem 200 MB com a fila. Salve uma cópia para guardar por mais tempo.</p>
         </div>
       </div>
       {!app.history.length ? (
@@ -26,20 +70,41 @@ export function HistoryView({ app }: { app: Dicta }) {
                     <span>{duration(entry.duration_ms!)}</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="quiet entry-copy"
-                  title={entry.mode === "partial" ? "Copiar prévia" : "Copiar texto completo"}
-                  aria-label={`Copiar texto de ${dateTime(entry.timestamp)}`}
-                  disabled={app.pending.has("copy")}
-                  onClick={() => void app.copy(entry.text)}
-                >
-                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <rect x="8" y="8" width="12" height="12" rx="2" />
-                    <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
-                  </svg>
-                </button>
+                <div className="history-actions">
+                  {entry.has_audio && (
+                    <button
+                      type="button"
+                      className="quiet recording-toggle"
+                      disabled={busy}
+                      aria-pressed={entry.id === listening}
+                      aria-label={`${entry.id === listening ? "Fechar" : "Ouvir"} gravação de ${dateTime(entry.timestamp)}`}
+                      title={busy ? "Conclua o ditado para ouvir" : "Gravação original"}
+                      onClick={() => setListening(entry.id === listening ? null : entry.id)}
+                    >
+                      <svg viewBox="0 0 20 20" aria-hidden="true">
+                        <path d="M2 8v4m4-8v12m4-14v16m4-13v10m4-7v4" />
+                      </svg>
+                      Áudio
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="quiet entry-copy"
+                    title={entry.mode === "partial" ? "Copiar prévia" : "Copiar texto completo"}
+                    aria-label={`Copiar texto de ${dateTime(entry.timestamp)}`}
+                    disabled={app.pending.has("copy")}
+                    onClick={() => void app.copy(entry.text)}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="8" y="8" width="12" height="12" rx="2" />
+                      <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+                    </svg>
+                  </button>
+                </div>
               </div>
+              {entry.has_audio && listening === entry.id && !busy && (
+                <RecordingPlayer app={app} entryId={entry.id} />
+              )}
               <details className="text-entry">
                 <summary>
                   <div className="entry-summary">
@@ -85,7 +150,7 @@ export function QueueView({ app }: { app: Dicta }) {
           <h1>Fila</h1>
           <p>
             {count
-              ? `${count} ${count === 1 ? "item para retomar" : "itens para retomar"}. Até 200 MB de áudio. Ao atingir o limite, o Dicta remove as gravações mais antigas e mantém as prévias no histórico.`
+              ? `${count} ${count === 1 ? "item para retomar" : "itens para retomar"}. A fila e o histórico compartilham 200 MB de áudio. As gravações mais antigas são removidas primeiro. Os textos permanecem.`
               : "Tudo em dia. Nenhum item pendente."}
           </p>
         </div>

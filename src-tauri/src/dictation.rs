@@ -935,7 +935,7 @@ async fn finish_text(
         let _ = tokio::task::spawn_blocking(move || delivery::deliver(&app, &paste, target)).await;
     }
     let _ = ctx.app.emit("response-ready", ());
-    cleanup(&ctx.root, id);
+    // finish_audio applies retention after normal delivery and recovery.
     Ok(Some(result))
 }
 

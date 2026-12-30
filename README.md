@@ -2,7 +2,7 @@
 
 Aplicativo Windows de ditado com Tauri 2, Rust e React. O backend local captura áudio, persiste sessões em SQLite e chama a API OpenAI diretamente. Não há servidor próprio intermediário.
 
-Versão: **0.5.14**. A interface foi reorganizada para priorizar a prévia, com histórico e fila compactos. O aceite de colagem entre aplicativos, hibernação e qualidade de fala real continua pendente; consulte [o change OpenSpec](openspec/changes/review-dicta-reliability-and-streaming/tasks.md).
+Versão: **0.5.15**. A interface foi reorganizada para priorizar a prévia, com histórico e fila compactos. O aceite de colagem entre aplicativos, hibernação e qualidade de fala real continua pendente; consulte [o change OpenSpec](openspec/changes/review-dicta-reliability-and-streaming/tasks.md).
 
 ## Ditado
 
@@ -87,7 +87,9 @@ O perfil de produção é `%LOCALAPPDATA%\com.dicta.app`. Contém `dicta.db`, se
 
 Defina `OPENAI_API_KEY` no ambiente ou em `.env` no perfil. Debug pode consultar o `.env` do perfil instalado e, depois, o do checkout. Nunca comite a chave. Esta entrega mantém o mecanismo de credenciais existente; a migração para Windows Credential Manager continua pendente.
 
-O SQLite contém o histórico e o conteúdo necessário para recuperar sessões; o spool guarda áudio pendente. Não são criptografados pelo aplicativo. Áudio de sessões concluídas ou explicitamente descartadas é removido. Ao abrir o Dicta e ao finalizar gravações ou recuperações, o aplicativo limita o áudio pendente a 200 MB (200.000.000 bytes, somando PCM e WAV). As gravações mais antigas saem da fila por inteiro. O histórico mantém as prévias disponíveis com a data original. Durante a captura, o uso pode passar temporariamente desse limite.
+O SQLite contém o histórico e os dados para recuperar sessões. A partir da versão 0.5.15, ditados concluídos e recuperados mantêm o áudio contínuo local, sem as cópias de cada trecho. O aplicativo não criptografa esses arquivos. Em **Histórico → Áudio**, ouça o original ou use **Salvar WAV** para criar uma cópia em Downloads. A cópia fica fora da limpeza automática. A reprodução e a exportação são locais.
+
+A fila e o histórico compartilham 200 MB (200.000.000 bytes, somando PCM e WAV). Ao abrir o Dicta e ao finalizar gravações ou recuperações, o aplicativo remove os áudios mais antigos por inteiro até respeitar esse limite. O texto e as prévias disponíveis permanecem no histórico. Durante a captura, o uso pode passar temporariamente desse limite. Descartar uma pendência remove o áudio dela. Gravações já apagadas pelas versões anteriores não podem ser recuperadas pelo aplicativo.
 
 Ajustes exibe a versão instalada, o status e a ação **Verificar atualizações**. A instalação continua automática após o término das tarefas. O primeiro aviso da versão instalada permanece até ser dispensado. Não envie esses arquivos como diagnóstico sem revisar seu conteúdo.
 
